@@ -15,6 +15,14 @@ Reads 3dcraft (`.3dcraft`) designs; other CAD sources may follow.
 - Agents working in parallel each own their directories. Only the orchestrator edits shared
   files (the root `Cargo.toml`, this file).
 
+## Build server
+
+- The default build server is the build server (<host-ip>, user `<user>`, SSH alias
+  the build server): 32 cores, much RAM. Run heavy builds and test runs there
+  (`cargo build`, `cargo clippy`, `cargo test`, the wasm32 build) rather than on the laptop.
+- Reach it with `ssh the build server; the `HostKeyAlias` in the SSH config means the bare IP fails
+  host key verification.
+
 ## Rules
 
 1. Own wgpu renderer. No Bevy, no game engine, no ECS crate.
