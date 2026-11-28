@@ -42,7 +42,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgtk-3-dev libudev-dev mesa-vulkan-drivers
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
+      # One process per test: in one `cargo test` process the visioncraft lib tests hold on to
+      # their GPU memory and grow to ~20 GB at 4 threads, past the 16 GB runner, which then shuts
+      # down. Per process the peak stays at ~7.5 GB. nextest skips doctests; the workspace has
+      # none that run (only `text` and `ignore` blocks), so `cargo test --doc` is not needed.
+      - run: cargo nextest run --workspace --locked --no-fail-fast
         env:
           # No hardware GPU here: render the reference scenes, compare them on a real GPU.
           VISIONCRAFT_RENDER_ONLY: 1
