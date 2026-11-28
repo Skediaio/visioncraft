@@ -413,8 +413,11 @@ fn a_detail_shows_near_the_eye_only_where_its_layer_is() {
          {changed} of {} pixels changed by more than two steps",
         pixels(LEFT)
     );
+    // How much contrast the detail adds depends on the adapter's filtering: 40.8 -> 53.5 on a
+    // real GPU (x1.31), 37.2 -> 40.9 on CI's llvmpipe (Mesa 26.0, x1.10). The bar only has to
+    // tell "some" from "none"; the changed-pixel count above already fails without the detail.
     assert!(
-        var1 > var0 * 1.15,
+        var1 > var0 * 1.05,
         "the detail adds no contrast: variance {var0:.1} -> {var1:.1}"
     );
     assert!(
