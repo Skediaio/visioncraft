@@ -9266,9 +9266,18 @@ impl Targets {
     }
 }
 
-/// Adapter and device without a surface, for tests and the offscreen bench.
-/// Fails (never falls back silently) when no adapter exists.
+/// Adapter and device without a surface, for tests and the offscreen bench, with wgpu's
+/// default limits (WebGPU's, so native tests hit the same limits as browsers). Fails (never
+/// falls back silently) when no adapter exists.
 pub async fn headless_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    headless_device_with(wgpu::Limits::default()).await
+}
+
+/// `headless_device()` with `limits` in place of the defaults (lowered only, for tests of code
+/// that stays within a limit: wgpu itself then refuses what goes past it).
+pub async fn headless_device_with(
+    limits: wgpu::Limits,
+) -> Result<(wgpu::Device, wgpu::Queue), String> {
     // One instance at a time: the Vulkan loader crashes (null call in
     // `vkEnumerateInstanceExtensionProperties`) when threads create instances at once.
     static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -9296,6 +9305,7 @@ pub async fn headless_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
     adapter
         .request_device(&wgpu::DeviceDescriptor {
             required_features,
+            required_limits: limits,
             ..Default::default()
         })
         .await
