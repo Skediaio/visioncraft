@@ -17,7 +17,8 @@
 // Operator", HPG 2018; Mikkelsen, "Practical Real-Time Hex-Tiling", JCGT 11(3), 2022). The turned
 // copies' normals are turned back by the same angle.
 // Detail textures (per layer, terrain.set_layer_detail): a finer map over a layer's own near the
-// eye (`terrain_detail`), so a field or a desert neither blurs up close nor repeats from afar.
+// eye (`terrain_detail`), tinting that layer only, so a field or a desert neither blurs up close
+// nor repeats from afar.
 // Module: common.wgsl + scene.wgsl + this file (group 1 is the terrain's
 // own layout, bindings 13-19, so it never collides with the material's).
 
@@ -124,23 +125,29 @@ fn whiteout(tn: vec3<f32>, n: vec3<f32>, t: vec3<f32>, b: vec3<f32>) -> vec3<f32
     return w.x * t + w.y * b + w.z * axis;
 }
 
-// The layers' detail textures (terrain.set_layer_detail) over what the layers drew (`s` so far):
-// `blend` is each layer's height-blend weight from the layer loop and `k` its normaliser, so a
-// layer's share is blend * k. A detail weighs strength x share x (1 - smoothstep(0.6 fade, fade,
-// distance to the eye)), as Unreal's landscape detail textures and Unity's terrain detail maps
-// fade. The map is taken relative to its own mean (the array's top mip): the layer keeps its
-// brightness whatever map is chosen, and only the map's detail modulates the colour (0..4 times).
-// Steep ground projects it triplanar like the layer's own maps, so it does not stretch, and the
-// detail normal perturbs the shaded normal by the whiteout blend, its slope scaled by the total
-// weight. Nothing runs when no layer has a detail or the eye is past the farthest fade: with
-// explicit gradients and levels the samples need no derivatives, so the branches may be as they
-// are. A project without a detail shades exactly as before.
+// The layers' detail textures (terrain.set_layer_detail) over what the layers drew: `contrib` is
+// each layer's own colour contribution to `s.base` before the normaliser `k` (the layer loop
+// adds sampled colour x layer colour x height-blend weight), `blend` each layer's height-blend
+// weight and `k` the normaliser, so a layer's share is blend * k. A detail tints its own layer
+// only: the layer's contribution is scaled by mix(1, ratio, a), with `a` the layer's own weight,
+// strength x (1 - smoothstep(0.6 fade, fade, distance to the eye)) as Unreal's landscape detail
+// textures and Unity's terrain detail maps fade, clamped to 0..1, and `ratio` its map taken
+// relative to its own mean (the array's top mip): the layer keeps its brightness whatever map is
+// chosen, and only the map's detail modulates the colour (0..4 times). A layer without a detail
+// keeps its contribution as it is, so where a layer with a detail blends with one without, only
+// the first is modulated. Steep ground projects the map triplanar like the layer's own maps, so
+// it does not stretch, and the detail normal perturbs the shaded normal by the whiteout blend,
+// its slope scaled by the layers' total weight (share x own weight). Nothing runs when no layer
+// has a detail or the eye is past the farthest fade: with explicit gradients and levels the
+// samples need no derivatives, so the branches may be as they are. A project without a detail
+// shades exactly as before.
 fn terrain_detail(
     world: vec3<f32>,
     dwx: vec3<f32>,
     dwy: vec3<f32>,
     n: vec3<f32>,
     steep: bool,
+    contrib: array<vec3<f32>, 8>,
     blend: array<f32, 8>,
     k: f32,
     s: ptr<function, Surface>,
@@ -152,6 +159,7 @@ fn terrain_detail(
     if dist >= terrain.detail.y {
         return;
     }
+    // Each layer with a detail: its share times its own weight.
     var amount: array<f32, 8>;
     var total = 0.0;
     for (var i = 0; i < 8; i++) {
@@ -170,30 +178,36 @@ fn terrain_detail(
         frame.weight = vec3<f32>(0.0, 1.0, 0.0);
     }
     let mean_lod = f32(textureNumLevels(terrain_detail_base) - 1u);
-    var factor = vec3<f32>(0.0);
-    // The detail normals per projection, weighted, and the weights.
+    // The layers' contributions, each with its own detail; the detail normals per projection,
+    // weighted, and the weights.
+    var tinted = vec3<f32>(0.0);
     var tn: array<vec3<f32>, 3>;
     var nw = vec3<f32>(0.0);
     for (var i = 0; i < 8; i++) {
+        var factor = vec3<f32>(1.0);
         if amount[i] > 0.0 {
             let d = terrain.layers[i].detail;
             let l = triplanar(world, dwx, dwy, n, d.x);
             let mean = textureSampleLevel(terrain_detail_base, terrain_smp, vec2<f32>(0.5), i, mean_lod).rgb;
+            var ratio = vec3<f32>(0.0);
             for (var p = 0; p < 3; p++) {
                 if frame.weight[p] > 0.0 {
                     let w = amount[i] * frame.weight[p];
                     let c = textureSampleGrad(terrain_detail_base, terrain_smp, l.uv[p], i, l.dx[p], l.dy[p]).rgb;
-                    factor += w * clamp(c / max(mean, vec3<f32>(1e-3)), vec3<f32>(0.0), vec3<f32>(4.0));
+                    ratio += frame.weight[p] * clamp(c / max(mean, vec3<f32>(1e-3)), vec3<f32>(0.0), vec3<f32>(4.0));
                     if d.w >= 2.0 {
                         tn[p] += decode_normal(textureSampleGrad(terrain_detail_normal, terrain_smp, l.uv[p], i, l.dx[p], l.dy[p])) * w;
                         nw[p] += w;
                     }
                 }
             }
+            // The layer's own weight, at most 1 (its share is in its contribution).
+            let a = min(d.y * (1.0 - smoothstep(d.z * 0.6, d.z, dist)), 1.0);
+            factor = mix(vec3<f32>(1.0), ratio, a);
         }
+        tinted += contrib[i] * factor;
     }
-    let a = min(total, 1.0);
-    (*s).base = vec4<f32>((*s).base.rgb * mix(vec3<f32>(1.0), factor / total, a), (*s).base.a);
+    (*s).base = vec4<f32>(tinted * k, (*s).base.a);
     var nsum = vec3<f32>(0.0);
     var perturbed = false;
     for (var p = 0; p < 3; p++) {
@@ -356,7 +370,6 @@ fn terrain_surface(in: TerrainVarying) -> Surface {
         }
     }
     var s: Surface;
-    var base = vec3<f32>(0.0);
     var nsum = vec3<f32>(0.0);
     var rough = 0.0;
     var ao = 0.0;
@@ -364,8 +377,10 @@ fn terrain_surface(in: TerrainVarying) -> Surface {
     var variation = 0.0;
     var puddles = 0.0;
     var total = 0.0;
-    // Each layer's height-blend weight, for its detail texture (terrain_detail).
+    // Each layer's height-blend weight and what it adds to the base colour, for its detail
+    // texture (terrain_detail).
     var blend: array<f32, 8>;
+    var contrib: array<vec3<f32>, 8>;
     for (var i = 0; i < 8; i++) {
         if weights[i] > 0.004 {
             let b = max(orm[i].a + weights[i] - (top - HEIGHT_DEPTH), 0.0);
@@ -374,10 +389,10 @@ fn terrain_surface(in: TerrainVarying) -> Surface {
                 let layer = terrain.layers[i];
                 let l = layer_lookup(in.world, dwx, dwy, n, layer.params.y, steep);
                 if !steep && layer.extra.y > 0.5 {
-                    base += hex_base(l, i, hexw[i]).rgb * layer.color.rgb * b;
+                    contrib[i] = hex_base(l, i, hexw[i]).rgb * layer.color.rgb * b;
                     nsum += hex_normal(l, n, i, layer.params.w, hexw[i]) * b;
                 } else {
-                    base += terrain_sample(terrain_base, l, i).rgb * layer.color.rgb * b;
+                    contrib[i] = terrain_sample(terrain_base, l, i).rgb * layer.color.rgb * b;
                     nsum += terrain_normal_sample(l, n, i, layer.params.w) * b;
                 }
                 rough += (layer.params.x * orm[i].g + layer.color.a) * b;
@@ -389,6 +404,10 @@ fn terrain_surface(in: TerrainVarying) -> Surface {
             }
         }
     }
+    var base = vec3<f32>(0.0);
+    for (var i = 0; i < 8; i++) {
+        base += contrib[i];
+    }
     let k = 1.0 / max(total, 1e-5);
     s.base = vec4<f32>(base * k, 1.0);
     s.n = normalize(select(nsum, n, dot(nsum, nsum) < 1e-8));
@@ -398,7 +417,7 @@ fn terrain_surface(in: TerrainVarying) -> Surface {
     s.ao = mix(1.0, ao * k, 0.6);
     s.emissive = vec3<f32>(0.0);
     s.puddle = puddles * k;
-    terrain_detail(in.world, dwx, dwy, n, steep, blend, k, &s);
+    terrain_detail(in.world, dwx, dwy, n, steep, contrib, blend, k, &s);
     s = macro_variation(s, in.world, variation * k);
     // The outer band blends into the infinite ground: no border.
     if terrain.ground.w > 0.0 {
