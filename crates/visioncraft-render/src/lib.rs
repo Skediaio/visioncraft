@@ -9517,7 +9517,18 @@ mod tests {
     /// azimuth 200, in front of the eye: shadows fall towards it.
     fn mover_scene(height: f32, cascades: u32) -> (wgpu::Device, wgpu::Queue, Renderer, ItemId) {
         let (device, queue) = pollster::block_on(headless_device()).expect("device");
-        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let (r, mover) = mover_scene_on(&device, &queue, height, cascades);
+        (device, queue, r, mover)
+    }
+
+    /// `mover_scene` on a given device and queue.
+    fn mover_scene_on(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        height: f32,
+        cascades: u32,
+    ) -> (Renderer, ItemId) {
+        let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
         r.resize(64, 36);
         r.set_quality(Quality {
             cascades,
@@ -9547,7 +9558,7 @@ mod tests {
         let eye = Vec3::new(0.0, 1.7, 0.0);
         let (view, proj, _) = demo::camera(eye, eye + Vec3::Z, 16.0 / 9.0);
         r.set_camera(view, proj, eye);
-        (device, queue, r, mover)
+        (r, mover)
     }
 
     /// What the frame to come does with the moved items' bounds (`update_moved`, then
@@ -9795,22 +9806,41 @@ mod tests {
     /// the far one cached round the eye with a 12 m margin and first sampled 21.9 m away), the
     /// mover where `pose` puts it.
     fn walking_scene(pose: Mat4) -> (wgpu::Device, wgpu::Queue, Renderer, ItemId) {
-        let (device, queue, mut r, mover) = mover_scene(1.0, 4);
-        r.set_quality(Quality::HIGH);
-        r.set_instance(mover, 0, pose);
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let (r, mover) = walking_scene_on(&device, &queue, pose);
         (device, queue, r, mover)
     }
 
-    /// The camera `steps` frames into the walk: 3 cm ahead and a quarter of a degree round
-    /// per frame from the origin looking down +z, level.
-    fn walking_camera(steps: u32) -> demo::Camera {
-        let yaw = 0.25f32.to_radians() * steps as f32;
-        let eye = Vec3::new(0.0, 1.7, 0.03 * steps as f32);
-        demo::camera(eye, eye + Vec3::new(yaw.sin(), 0.0, yaw.cos()), 16.0 / 9.0)
+    /// `walking_scene` on a given device and queue.
+    fn walking_scene_on(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pose: Mat4,
+    ) -> (Renderer, ItemId) {
+        let (mut r, mover) = mover_scene_on(device, queue, 1.0, 4);
+        r.set_quality(Quality::HIGH);
+        r.set_instance(mover, 0, pose);
+        (r, mover)
     }
 
-    /// `frames` of the walk: frame `i` (from 1) has the camera `walking_camera(i)` and the
-    /// mover where `pose(i)` puts it (a clip playing).
+    /// The camera `steps` frames into the walk: 3 cm ahead and a quarter of a degree round
+    /// per frame from the origin, looking `down` degrees below the horizon.
+    fn walking_camera(steps: u32, down: f32) -> demo::Camera {
+        let (yaw, pitch) = (0.25f32.to_radians() * steps as f32, down.to_radians());
+        let eye = Vec3::new(0.0, 1.7, 0.03 * steps as f32);
+        demo::camera(
+            eye,
+            eye + Vec3::new(
+                yaw.sin() * pitch.cos(),
+                -pitch.sin(),
+                yaw.cos() * pitch.cos(),
+            ),
+            16.0 / 9.0,
+        )
+    }
+
+    /// `frames` of the walk: frame `i` (from 1) has the camera `walking_camera(i, 0.0)` and
+    /// the mover where `pose(i)` puts it (a clip playing).
     fn walk(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -9820,7 +9850,7 @@ mod tests {
         pose: &dyn Fn(u32) -> Mat4,
     ) {
         for i in 1..=frames {
-            let (view, proj, eye) = walking_camera(i);
+            let (view, proj, eye) = walking_camera(i, 0.0);
             r.set_camera(view, proj, eye);
             r.set_instance(mover, 0, pose(i));
             frame(device, queue, r);
@@ -9902,7 +9932,7 @@ mod tests {
         frame(&device, &queue, &mut r);
         let far_draws = r.far_draws;
         for i in 1..=60 {
-            let (view, proj, eye) = walking_camera(i);
+            let (view, proj, eye) = walking_camera(i, 0.0);
             r.set_camera(view, proj, eye);
             r.set_instance(mover, 0, sliding(15.0, i));
             frame(&device, &queue, &mut r);
@@ -9915,34 +9945,176 @@ mod tests {
         }
     }
 
-    /// After the walk the picture is a fresh renderer's. The door 4 m ahead swings through
-    /// the walk; the frame after it (the same camera and pose) equals, byte for byte, the
-    /// frame of a fresh renderer of the scene, the camera and the door's pose of that moment
-    /// after the same number of frames. The far map the walk never drew still shows the door's
-    /// shadow of the first frame where it fell in that map: no pixel may show it (a ghost).
-    /// None can: that shadow lies within 4.5 m of the eye, which the cascades drawn every
-    /// frame shade, and the middle maps drawn each frame cover their slices.
-    #[test]
-    fn after_the_walk_the_picture_is_a_fresh_renderer_s() {
-        let (device, queue, mut r, mover) = walking_scene(swinging(4.0, 0));
-        frame(&device, &queue, &mut r);
-        walk(&device, &queue, &mut r, mover, 60, &|i| swinging(4.0, i));
-        let frames = r.frame;
-        let walked = pixels(&mut r, &device, &queue, 64, 36);
-        let (view, proj, eye) = walking_camera(60);
-        let (device, queue, mut fresh, _) = walking_scene(swinging(4.0, 60));
-        fresh.set_camera(view, proj, eye);
-        for _ in 0..frames {
-            frame(&device, &queue, &mut fresh);
+    /// The sea of the reflection scene: level 0, a light swell.
+    fn calm_sea() -> Sea {
+        Sea {
+            level: 0.0,
+            wave_height_m: 0.2,
+            peak_wavelength_m: 4.0,
+            direction: [0.0, 1.0],
+            color: [0.02, 0.05, 0.08],
+            turbidity: 0.5,
+            flow: [0.0, 0.0],
+            foam: 0.1,
+            freezes: false,
+            outline: Vec::new(),
+            coast: Vec::new(),
         }
-        let expected = pixels(&mut fresh, &device, &queue, 64, 36);
-        assert_eq!(
-            colour_delta(&walked, &expected),
-            (0, 0),
-            "colour bytes of the picture after the walk that differ from a fresh renderer's"
+    }
+
+    /// The mover of the reflection scene: a 2 m box, `i` steps of 2 cm to the side, floating
+    /// with its base 5 m up, 12 m ahead.
+    fn floating(i: u32) -> Mat4 {
+        Mat4::from_translation(Vec3::new(0.02 * i as f32, 5.0, 12.0))
+    }
+
+    /// A scene for the planar reflection of the walking tests: no ground, the sea at y = 0
+    /// (a planar pass), and the floating box, at HIGH, for the walking camera that looks 15
+    /// degrees down (`walking_camera(i, 15.0)`). With a 50 degree field of view the top edge of
+    /// that view is 10 degrees above the horizon: the box (its base 3.3 m above the eye, 11 m
+    /// ahead at the nearest) is above it, so the camera's own view shades from no cascade at
+    /// the box. Its mirror image is inside the view, 12 to 15 m away along the view axis,
+    /// where the sea's reflection shades it and nothing is sealed; the box lies in the third
+    /// map's light box (its slice's sphere reaches back to the eye). The sun at 45 degrees from
+    /// behind the eye throws the box's shadow onto the water 16 to 20 m ahead: in the third
+    /// cascade's range (10.3 to 24 m).
+    fn floating_scene_on(device: &wgpu::Device, queue: &wgpu::Queue) -> (Renderer, ItemId) {
+        let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r.resize(64, 36);
+        r.set_quality(Quality::HIGH);
+        r.set_sea(Some(calm_sea()));
+        r.set_sun(&Sun::from_angles(20.0, 45.0));
+        let material = r.add_material(&Material::default());
+        let mut m = demo::MeshData::default();
+        m.add_box(Vec3::ZERO, Vec3::splat(2.0));
+        let mesh = r.add_mesh(&m.mesh()).expect("mesh");
+        let mover = r.add_item(mesh, material, &[floating(0)]);
+        let (view, proj, eye) = walking_camera(0, 15.0);
+        r.set_camera(view, proj, eye);
+        (r, mover)
+    }
+
+    /// Through `render`, at HIGH, with the sea's planar reflection in view: the floating box
+    /// moves 2 cm a frame while the camera walks (looking 15 degrees down). The box is above
+    /// the camera's view, so the camera's own cascades are not marked for it; the reflection
+    /// shades its mirror image from the third cascade, where nothing is sealed, and its shadow
+    /// lies on the water in that cascade's range. The third map is drawn in every frame then,
+    /// the frames the second map is scheduled and the third lags included. It used to keep the
+    /// frame before's map on those frames: the box's shadow of the frame before, in the water.
+    #[test]
+    fn a_planar_reflection_keeps_the_middle_maps_a_mover_reaches_fresh() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let (mut r, mover) = floating_scene_on(&device, &queue);
+        frame(&device, &queue, &mut r);
+        assert!(
+            r.stats()
+                .water
+                .iter()
+                .any(|w| w.item.is_none() && w.tier == WaterTier::Planar),
+            "the sea has a planar pass: {:?}",
+            r.stats().water
+        );
+        let b = r.items[mover.0 as usize].as_ref().unwrap().bounds.unwrap();
+        let cascades = r.cascades();
+        assert!(
+            !outside(r.cascade_rendered[2].unwrap(), b, false),
+            "the box lies in the third map's light box"
+        );
+        assert!(
+            !r.shade_view(r.view, &cascades)
+                .shades_from(b, 2, &cascades.splits),
+            "the camera's view does not shade the box from the third cascade"
+        );
+        assert!(
+            r.shade_view(r.view * mirror_matrix(0.0), &cascades)
+                .shades_from(b, 2, &cascades.splits),
+            "the sea's reflection does"
+        );
+        for i in 1..=60 {
+            let (view, proj, eye) = walking_camera(i, 15.0);
+            r.set_camera(view, proj, eye);
+            r.set_instance(mover, 0, floating(i));
+            frame(&device, &queue, &mut r);
+            assert_eq!(
+                r.cascade_rendered[2],
+                Some(r.cascades().view_proj[2]),
+                "frame {}: the third map with the frame's view",
+                i + 1
+            );
+        }
+    }
+
+    /// Every frame of a walk is a full redraw's. Two renderers of the same scene walk the same
+    /// walk (the camera `camera(i)`, the mover `pose(i)`): one as the app runs it, with its
+    /// shadow caches, and one that redraws every shadow map every frame (`refresh_shadows`).
+    /// From the second frame on, each frame of the first is the second's, byte for byte, at
+    /// 256x144. A map that still showed the mover's shadow of the frame before, sampled
+    /// anywhere (the camera's view, a planar reflection's), would differ: a difference is a
+    /// finding, not a tolerance.
+    fn assert_the_walk_is_a_full_redraw_s(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: impl Fn() -> (Renderer, ItemId),
+        camera: impl Fn(u32) -> demo::Camera,
+        pose: &dyn Fn(u32) -> Mat4,
+        frames: u32,
+    ) {
+        const SIZE: (u32, u32) = (256, 144);
+        let (mut cached, mover) = scene();
+        let (mut full, mover_full) = scene();
+        for r in [&mut cached, &mut full] {
+            r.resize(SIZE.0, SIZE.1);
+        }
+        for i in 0..=frames {
+            let (view, proj, eye) = camera(i);
+            for (r, m) in [(&mut cached, mover), (&mut full, mover_full)] {
+                r.set_camera(view, proj, eye);
+                r.set_instance(m, 0, pose(i));
+            }
+            full.refresh_shadows();
+            let a = pixels(&mut cached, device, queue, SIZE.0, SIZE.1);
+            let b = pixels(&mut full, device, queue, SIZE.0, SIZE.1);
+            if i > 0 {
+                assert_eq!(
+                    colour_delta(&a, &b),
+                    (0, 0),
+                    "frame {}: colour bytes that differ from a full redraw's",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    /// The door 4 m ahead swings through the walk of the mark tests: every frame from the
+    /// second on is a full redraw's. (The frame after the walk used to be compared with a
+    /// fresh renderer's alone, at 64x36.)
+    #[test]
+    fn every_frame_of_the_walk_is_a_full_redraw_s() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        assert_the_walk_is_a_full_redraw_s(
+            &device,
+            &queue,
+            || walking_scene_on(&device, &queue, swinging(4.0, 0)),
+            |i| walking_camera(i, 0.0),
+            &|i| swinging(4.0, i),
+            60,
         );
     }
 
+    /// The same over water: the sea's planar reflection in view and the floating box, the
+    /// scene of `a_planar_reflection_keeps_the_middle_maps_a_mover_reaches_fresh`.
+    #[test]
+    fn every_frame_of_the_walk_over_water_is_a_full_redraw_s() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        assert_the_walk_is_a_full_redraw_s(
+            &device,
+            &queue,
+            || floating_scene_on(&device, &queue),
+            |i| walking_camera(i, 15.0),
+            &floating,
+            60,
+        );
+    }
     /// A mover the far map is spared for, because no view of the frame samples its shadow
     /// from the far cascade, is not lost: its reach is kept (`far_dirty`) and the frame a view
     /// samples it in draws the far map again. A door's clip playing 30 m behind the camera (in
