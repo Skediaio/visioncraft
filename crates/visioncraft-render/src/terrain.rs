@@ -19,7 +19,8 @@ pub const EDGE_BAND_M: f32 = 8.0;
 pub(crate) const UNIFORM_SIZE: u64 = (MAX_LAYERS as u64) * 64 + 48;
 
 /// A layer's detail texture (the core's `LayerDetail`): a finer map over the
-/// layer's own near the eye, faded out with distance (terrain.wgsl).
+/// layer's own near the eye, tinting that layer only, faded out with distance
+/// (terrain.wgsl).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainDetail {
     /// sRGB colour map (absent: white, which changes nothing).
