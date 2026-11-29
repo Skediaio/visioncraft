@@ -4672,9 +4672,10 @@ impl Renderer {
             Some(c) => c.proj == self.proj && c.eye.distance(self.eye) < cascades.margin,
             None => false,
         };
-        // The near cascade every frame; with three or more, the middle ones
-        // on alternate frames (sampled with the matrix they were rendered
-        // with; points they no longer cover fall through to the next one).
+        // The near cascade every frame; with three or more, the middle ones on alternate frames
+        // (sampled with the matrix they were rendered with; points they no longer cover fall
+        // through to the next one), and one more when `stale_moved` has a moved shadow reach a
+        // later cascade through the gap of a lagging one.
         let sun_moving = std::mem::take(&mut self.sun_moving);
         let mut refresh = [false; shadow::MAX_CASCADES];
         for (c, r) in refresh.iter_mut().enumerate().take(cascades.count) {
@@ -6486,6 +6487,12 @@ impl Renderer {
     ///   shadow can be sampled in (`ShadeView::shades_from`), is marked `cascade_stale`: still
     ///   sampled with its own matrix, redrawn by `cascade_refresh`. The cascades before the
     ///   first one it casts into (`set_item_shadow_cascades`) never held it;
+    /// * a middle map (not the first, not the cached far one) is drawn with the frame's view
+    ///   when `cascade_refresh` draws it anyway, or once it is marked stale with the sun
+    ///   standing still, and so covers its slice (`covers_now`): a moved shadow that a later
+    ///   cascade would shade only through its gap has that map drawn instead (`shaded_from`),
+    ///   not the far one. While the sun moves a stale middle map keeps its alternate frames,
+    ///   and nothing is sealed through its gap;
     /// * the cached far cascade, when the view spares it: the shadow's reach goes into
     ///   `far_dirty`, and the frame one of its views samples it in draws the far map
     ///   (`far_dirty_sampled`), so a clip that played behind the camera leaves no ghost once
@@ -6508,7 +6515,12 @@ impl Renderer {
             .min(self.ground.map_or(f32::INFINITY, |g| g.height));
         let last = cascades.count - 1;
         let cached = cascades.margin > 0.0;
-        let view = self.shade_view(self.view, cascades);
+        let mut view = self.shade_view(self.view, cascades);
+        // Which cascades cover their slice of the view this frame (`covers_now`); a middle map
+        // made stale below is drawn this frame with the sun standing still, and covers.
+        let drawn_when_stale = self.draws_stale_middle();
+        let mut cover: [bool; shadow::MAX_CASCADES] =
+            std::array::from_fn(|c| self.covers_now(c, cascades, self.view));
         let mut reached = std::mem::take(&mut self.reached);
         for &(before, after, from) in &reached {
             let Some(was) = before.zip(after).map(|(a, b)| union(a, b)) else {
@@ -6529,8 +6541,11 @@ impl Renderer {
                     // come (`far_dirty_sampled`), and goes when the map is drawn all the same.
                     self.far_dirty = Some(self.far_dirty.map_or(shadow, |d| union(d, shadow)));
                 }
-                if view.shades_from(shadow, c, &cascades.splits) {
+                if self.shaded_from(&mut view, &mut cover, shadow, c, &cascades.splits) {
                     self.cascade_stale[c] = true;
+                    if c < last && drawn_when_stale {
+                        cover[c] = true;
+                    }
                 }
             }
             if self.snow_drawn.is_some_and(|m| !outside(m, was, false)) {
@@ -6542,17 +6557,71 @@ impl Renderer {
         self.reached = reached;
     }
 
+    /// Whether the camera's view shades from cascade `c` anywhere in `b`
+    /// (`ShadeView::shades_from`), judged with the cascades before it that cover their slice
+    /// this frame (`cover`): in its own sampled range (all of them covering) it does, whatever
+    /// the gaps; only through the gap of a middle map, that map is drawn this frame instead
+    /// (`seal`) and nothing does: the cascade is still marked when the shadow lies in its own
+    /// range, and not when it would reach it only from below. While the sun moves nothing is
+    /// sealed through a gap (`draws_stale_middle`): the cascade is marked, as it always was.
+    fn shaded_from(
+        &mut self,
+        view: &mut ShadeView,
+        cover: &mut [bool; shadow::MAX_CASCADES],
+        b: Bounds,
+        c: usize,
+        splits: &[f32; shadow::MAX_CASCADES],
+    ) -> bool {
+        view.sealed[c] = true;
+        if view.shades_from(b, c, splits) {
+            return true;
+        }
+        // Only from below that range, through the gap of a middle map before it.
+        view.sealed[c] = cover[..c].iter().all(|&j| j);
+        if !view.shades_from(b, c, splits) {
+            return false;
+        }
+        if !self.draws_stale_middle() {
+            return true;
+        }
+        self.seal(c, cover);
+        view.sealed[c] = true;
+        false
+    }
+
+    /// Closes the gaps before cascade `c` for the camera's view: the middle maps that do not
+    /// cover their slice this frame (`cover`) are made stale, which `cascade_refresh` turns
+    /// into a draw this frame (`draws_stale_middle`): made for the frame's view, each covers
+    /// its slice as a never-drawn map does (`covers_slice`), and nothing of a slice before `c`
+    /// falls through to it. With four cascades one middle map is drawn by the frame's schedule
+    /// each frame, so at most the other one is a gap.
+    fn seal(&mut self, c: usize, cover: &mut [bool; shadow::MAX_CASCADES]) {
+        for j in 1..c {
+            if !cover[j] {
+                self.cascade_stale[j] = true;
+                cover[j] = true;
+            }
+        }
+    }
+
+    /// Whether `cascade_refresh` draws a stale middle map this frame: the sun stands still and
+    /// lights the scene (while it moves, a stale middle map keeps its alternate frames; unlit,
+    /// nothing draws).
+    fn draws_stale_middle(&self) -> bool {
+        !self.sun_moving && self.sun.illuminance > 0.0
+    }
+
     /// The view `view` as one that shades from the frame's cascades: the camera's, or a planar
     /// reflection's (the camera's mirrored in a water plane, `mirror_matrix`).
     fn shade_view(&self, view: Mat4, cascades: &shadow::Cascades) -> ShadeView {
         let mut sealed = [true; shadow::MAX_CASCADES];
-        // `covers_slice` takes a cascade drawn this frame (the first, or one without a map) as
-        // covering because it is drawn with the camera's view: that says nothing of a mirrored
-        // view's slices, so for any other view no cascade after the first is sealed (its
+        // A cascade drawn this frame covers the slice of the camera's view (the first, one
+        // without a map, a middle one of this frame: `covers_now`), which says nothing of a
+        // mirrored view's slices: for any other view no cascade after the first is sealed (its
         // sampled range reaches down to the eye).
         let own = view == self.view;
         for (k, s) in sealed.iter_mut().enumerate().take(cascades.count).skip(1) {
-            *s = own && (0..k).all(|j| self.covers_slice(j, cascades, view));
+            *s = own && (0..k).all(|j| self.covers_now(j, cascades, view));
         }
         ShadeView {
             view,
@@ -6561,11 +6630,39 @@ impl Renderer {
         }
     }
 
+    /// Whether cascade `c` covers its slice of the camera's view this frame: with the map it
+    /// was last drawn with (`covers_slice`), or with the one it is drawn with now
+    /// (`middle_drawn`), which is made for the frame's view as a never-drawn map's is.
+    fn covers_now(&self, c: usize, cascades: &shadow::Cascades, view: Mat4) -> bool {
+        self.covers_slice(c, cascades, view)
+            || self.middle_drawn(c, cascades.count, self.cascade_stale[c])
+    }
+
+    /// Whether middle cascade `c` (not the first, not the cached far one) is drawn this frame
+    /// for a reason of its own (`cascade_refresh`): never drawn, its alternate frame, or stale
+    /// with the sun standing still. `stale_moved` may still add a draw (`seal`).
+    fn middle_drawn(&self, c: usize, count: usize, stale: bool) -> bool {
+        0 < c
+            && c + 1 < count
+            && cascade_refresh(
+                c,
+                count,
+                false,
+                false,
+                self.cascade_rendered[c].is_some(),
+                self.frame,
+                self.sun_moving,
+                stale,
+                self.sun.illuminance > 0.0,
+            )
+    }
+
     /// Whether cascade `c`'s map covers the whole slice of `view` it shades (the slice lies
     /// in a sphere, `shadow::slice_sphere_world`; the map is that sphere's box in light space,
     /// snapped to whole texels): nothing of the slice then falls through to the next cascade.
     /// The first cascade is drawn every frame with the view of the frame, and one never drawn
-    /// (or dropped this frame) is drawn this frame with it: both cover.
+    /// (or dropped this frame) is drawn this frame with it: both cover. So does a middle map of
+    /// this frame, which `covers_now` adds.
     fn covers_slice(&self, c: usize, cascades: &shadow::Cascades, view: Mat4) -> bool {
         if c == 0 {
             return true;
