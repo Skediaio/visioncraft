@@ -20,6 +20,10 @@ nothing here is a promise of a date.
 - **GPU skinning for GameCraft** (next): linear-blend skinning of glTF skins (joints and
   weights per vertex, a joint palette per instance) in every vertex stage, skinned items kept
   out of the far shadow cache.
+- **Mesh arena reserve for GameCraft** (after skinning): the mesh arena starts at 2^16
+  vertices and doubles, copying everything it holds each time; on a large GameCraft scene (300k
+  entities, 300 roads of 8 km) that costs 2 to 2.8 s of the first scene. A caller-side reserve
+  (a capacity hint or `reserve(vertices)` before a batch of uploads) sizes it once.
 - **AppImage** (next): a Linux AppImage of the desktop app as a release asset, covered by
   `SHA256SUMS`.
 - **Test memory** (checked): the lib tests' growth in one process is glibc's per-thread arenas,
