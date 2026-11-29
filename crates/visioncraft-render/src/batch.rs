@@ -449,6 +449,11 @@ impl GatherList {
         }
         first..first + n
     }
+
+    pub fn chunks(&self, chunk: u32, align: u32) -> Vec<Chunk> {
+        let _ = (chunk, align);
+        todo!()
+    }
 }
 
 /// Workgroups along x before the dispatch wraps into y (the limit is 65,535 a dimension).
@@ -594,9 +599,76 @@ fn out_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("gathered instances"),
         size: u64::from(capacity) * INSTANCE_BYTES,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+        usage: wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
+}
+
+/// What the device allows the gather's buffers, from its limits (`Gather`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatherLimits {
+    /// Bytes one storage binding covers at most.
+    pub binding: u64,
+    /// Bytes a buffer holds at most.
+    pub buffer: u64,
+    /// Bytes a binding's offset is a multiple of.
+    pub offset_align: u32,
+}
+
+impl GatherLimits {
+    pub fn of(device: &wgpu::Device) -> Self {
+        let l = device.limits();
+        Self {
+            binding: l.max_storage_buffer_binding_size,
+            buffer: l.max_buffer_size,
+            offset_align: l.min_storage_buffer_offset_alignment,
+        }
+    }
+
+    pub fn binding_instances(&self) -> u32 {
+        todo!()
+    }
+
+    pub fn buffer_instances(&self) -> u32 {
+        todo!()
+    }
+
+    pub fn align_instances(&self) -> u32 {
+        todo!()
+    }
+
+    pub fn out_capacity(&self, needed: u32) -> Option<u32> {
+        let _ = needed;
+        todo!()
+    }
+
+    pub fn idx_capacity(&self, needed: u32) -> Option<u32> {
+        let _ = needed;
+        todo!()
+    }
+}
+
+/// One dispatch of a frame's gather.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub first: u32,
+    pub entries: Vec<(u32, u32, u32)>,
+}
+
+impl Chunk {
+    pub fn start(&self) -> u32 {
+        todo!()
+    }
+
+    pub fn end(&self) -> u32 {
+        todo!()
+    }
+
+    pub fn len(&self) -> u32 {
+        todo!()
+    }
 }
 
 #[cfg(test)]
@@ -759,10 +831,8 @@ mod tests {
         }
     }
 
-    /// A batch takes one entry per 64 of its instances, each a block of `BATCH` gathered
-    /// instances, in the order the batches close.
-    #[test]
-    fn batches_lie_in_blocks_of_64_gathered_instances() {
+    /// Three batches: one of three instances, one of seventy (two entries), one of one.
+    fn three_batches() -> GatherList {
         let mut list = GatherList::default();
         let add = |list: &mut GatherList, mesh: u32, rows: &[u32]| {
             let start = list.indices.len() as u32;
@@ -773,12 +843,289 @@ mod tests {
             list.batch(start, mesh)
         };
         assert_eq!(add(&mut list, 7, &[1, 1, 2]), 0..3);
-        assert_eq!(add(&mut list, 9, &[3; 70]), 64..134);
-        assert_eq!(add(&mut list, 7, &[4]), 192..193);
+        assert_eq!(add(&mut list, 9, &[3; 70]), 3..73);
+        assert_eq!(add(&mut list, 7, &[4]), 73..74);
         assert_eq!(
             list.batches,
             vec![(0, 3, 7), (3, 64, 9), (67, 6, 9), (73, 1, 7)]
         );
+        list
+    }
+
+    /// A batch keeps its place in the stream: its range is where its instances lie, the batch
+    /// gets one entry per 64 of them (in order), and the frame's gathered buffer needs a slot
+    /// per instance and none more.
+    #[test]
+    fn batches_keep_their_place_in_the_stream() {
+        let list = three_batches();
+        assert_eq!(list.indices.len(), 74);
+    }
+
+    /// A frame that fits one binding is one dispatch of every entry, whole. One that does not
+    /// is split at the binding ends: an entry that straddles one is copied by both dispatches,
+    /// every binding starts at a multiple of the alignment and holds at most a binding's
+    /// instances, and every instance is copied exactly once.
+    #[test]
+    fn entries_split_at_the_binding_ends_and_every_instance_is_copied_once() {
+        let list = three_batches();
+        let whole = list.chunks(1000, 4);
+        assert_eq!(whole.len(), 1, "one binding");
+        assert_eq!((whole[0].first, whole[0].len()), (0, 74));
+        assert_eq!(whole[0].entries, list.batches, "nothing split");
+        // Six instances a binding, its first a multiple of four: the seventy instances of the
+        // second batch are split over seventeen dispatches, the last of which also copies the
+        // third batch.
+        let chunks = list.chunks(6, 4);
+        assert_eq!(chunks.len(), 18);
+        assert_eq!(chunks[0].entries, vec![(0, 3, 7), (3, 3, 9)]);
+        assert_eq!(chunks[1].entries, vec![(6, 4, 9)]);
+        assert_eq!((chunks[1].first, chunks[1].len()), (4, 6));
+        assert_eq!(chunks[16].entries, vec![(66, 1, 9), (67, 3, 9)]);
+        assert_eq!((chunks[16].first, chunks[16].len()), (64, 6));
+        assert_eq!(chunks[17].entries, vec![(70, 3, 9), (73, 1, 7)]);
+        assert_eq!((chunks[17].first, chunks[17].len()), (68, 6));
+        for (i, c) in chunks.iter().enumerate() {
+            assert!(c.len() <= 6, "within one binding: {:?}", c);
+            assert_eq!(c.first % 4, 0, "aligned");
+            assert!(c.start() - c.first < 4, "the binding starts just before");
+            assert!(c.entries.iter().all(|&(_, n, _)| n <= BATCH));
+            if i > 0 {
+                assert_eq!(c.start(), chunks[i - 1].end(), "nothing skipped or twice");
+            }
+        }
+        assert_eq!((chunks[0].start(), chunks[17].end()), (0, 74));
+        // Two instances a binding: every entry is split, the first one in the middle.
+        let chunks = list.chunks(2, 1);
+        assert_eq!(chunks.len(), 37);
+        assert_eq!(chunks[0].entries, vec![(0, 2, 7)]);
+        assert_eq!(chunks[1].entries, vec![(2, 1, 7), (3, 1, 9)]);
+        assert!(
+            chunks
+                .iter()
+                .enumerate()
+                .all(|(i, c)| c.first == 2 * i as u32 && c.len() == 2)
+        );
+        // Nothing to gather: no dispatch.
+        assert!(GatherList::default().chunks(128, 4).is_empty());
+    }
+
+    /// A binding starts at every instance the offset alignment allows (an instance is 64 bytes),
+    /// and holds the whole instances that fit its bytes.
+    #[test]
+    fn a_binding_starts_where_the_offset_alignment_allows() {
+        for (align, instances) in [(4, 1), (64, 1), (128, 2), (256, 4), (512, 8)] {
+            let l = GatherLimits {
+                binding: 128 << 20,
+                buffer: 256 << 20,
+                offset_align: align,
+            };
+            assert_eq!(l.align_instances(), instances, "{align}");
+            assert_eq!(
+                l.binding_instances(),
+                2_097_152,
+                "128 MiB of 64-byte instances"
+            );
+            assert_eq!(l.buffer_instances(), 4_194_304, "256 MiB");
+        }
+        // Bytes that do not make a whole instance are left out.
+        let l = GatherLimits {
+            binding: 100 * 64 + 63,
+            buffer: 100 * 64 + 63,
+            offset_align: 256,
+        };
+        assert_eq!((l.binding_instances(), l.buffer_instances()), (100, 100));
+    }
+
+    /// The buffers grow by powers of two, never past what one binding holds while the frame
+    /// fits one, never past what the buffer may hold otherwise; `None` when the frame does not
+    /// fit at all.
+    #[test]
+    fn capacities_grow_within_the_limits() {
+        let l = GatherLimits {
+            binding: 128 << 20,
+            buffer: 256 << 20,
+            offset_align: 256,
+        };
+        assert_eq!(l.out_capacity(1_500_000), Some(2_097_152), "one binding");
+        assert_eq!(
+            l.out_capacity(2_097_153),
+            Some(4_194_304),
+            "two, the buffer holds"
+        );
+        assert_eq!(l.out_capacity(4_194_305), None, "not even the buffer");
+        assert_eq!(l.idx_capacity(11_000_068), Some(16_777_216));
+        assert_eq!(l.idx_capacity(67_108_865), None);
+        let odd = GatherLimits {
+            binding: 100 << 20,
+            buffer: 100 << 20,
+            offset_align: 256,
+        };
+        // Not a power of two: the largest whole number of instances that fits.
+        assert_eq!(odd.buffer_instances(), 1_638_400);
+        assert_eq!(odd.out_capacity(1_600_000), Some(1_638_400));
+        assert_eq!(odd.out_capacity(1_638_401), None);
+    }
+
+    /// 2.2 million instances in batches of one (40,000 meshes): a block of 64 slots per batch
+    /// was 9 GB, far past a binding; in the stream they take 2.2 million slots, gathered in two
+    /// bindings on WebGPU's limits, in a buffer `max_buffer_size` holds.
+    #[test]
+    fn two_million_tiny_batches_stay_within_the_binding_limit() {
+        let l = GatherLimits {
+            binding: 128 << 20,
+            buffer: 256 << 20,
+            offset_align: 256,
+        };
+        let total = 2_200_000u32;
+        assert!(
+            u64::from(total) * u64::from(BATCH) * INSTANCE_BYTES > l.binding,
+            "the blocks of 64 did not fit"
+        );
+        assert!(
+            u64::from(total) * INSTANCE_BYTES <= l.binding,
+            "the stream does"
+        );
+        let mut list = GatherList::default();
+        for s in 0..total {
+            list.indices.push(s);
+            list.materials.push(s % 1000);
+            list.batch(s, s % 40_000);
+        }
+        assert_eq!(list.batches.len(), total as usize);
+        let (chunk, align) = (l.binding_instances(), l.align_instances());
+        assert_eq!((chunk, align), (2_097_152, 4));
+        let chunks = list.chunks(chunk, align);
+        assert_eq!(chunks.len(), 2, "two bindings");
+        assert_eq!((chunks[0].first, chunks[0].end()), (0, 2_097_152));
+        assert_eq!((chunks[1].first, chunks[1].end()), (2_097_152, total));
+        for c in &chunks {
+            assert!(u64::from(c.len()) * INSTANCE_BYTES <= l.binding);
+            // The dispatch's `idx`: its entries, and each instance's pool index and material.
+            let words = 4 + 5 * u64::from(c.len());
+            assert!(words * 4 <= l.binding);
+        }
+        // The gathered buffer: the next power of two, which is `max_buffer_size` exactly.
+        assert_eq!(l.out_capacity(total), Some(4_194_304));
+        assert_eq!(
+            u64::from(l.out_capacity(total).unwrap()) * INSTANCE_BYTES,
+            l.buffer
+        );
+        assert_eq!(
+            l.out_capacity(total + 4_194_304 / 2),
+            None,
+            "more than the buffer"
+        );
+    }
+
+    /// Every gathered instance lands in the slot its draw reads (its pool matrix, the
+    /// material's row in m1.w, its batch's mesh in m2.w): in one dispatch while the frame fits
+    /// a binding, in several when it does not, and in one again once the buffers have grown.
+    /// The device's binding limit is 8 KiB, so wgpu itself refuses any binding past it.
+    #[test]
+    fn gathered_instances_land_in_their_slots_in_and_across_bindings() {
+        let (device, queue) = pollster::block_on(crate::headless_device_with(wgpu::Limits {
+            max_storage_buffer_binding_size: 8 << 10,
+            ..wgpu::Limits::default()
+        }))
+        .expect("device");
+        // A hundred instances in the pool, each with its index all over its words.
+        let pool = InstancePool::new(&device, 100);
+        let mut words = Vec::new();
+        for i in 0..100u32 {
+            words.extend_from_slice(&[
+                i,
+                0x1111_0000 | i,
+                0x2222_0000 | i,
+                0x3333_0000 | i,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                i * 3 + 1,
+                i * 5 + 2,
+                i * 7 + 3,
+                0xFFFF_0000 | i,
+            ]);
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        queue.write_buffer(&pool.buffer, 0, &bytes);
+        // A frame: `total` instances in batches of twelve sizes over 37 meshes.
+        let frame = |total: u32| {
+            let sizes = [1, 7, 64, 65, 3, 2, 33, 64, 1, 1, 1, 50];
+            let mut list = GatherList::default();
+            let (mut mesh_of, mut s) = (Vec::new(), 0);
+            while s < total {
+                let mesh = s % 37;
+                let n = sizes[mesh as usize % sizes.len()].min(total - s);
+                for _ in 0..n {
+                    list.indices.push(s % 100);
+                    list.materials.push((s * 7) % 211);
+                    mesh_of.push(mesh);
+                    s += 1;
+                }
+                list.batch(s - n, mesh);
+            }
+            (list, mesh_of)
+        };
+        let mut gather = Gather::new(&device);
+        // The small frames fit one binding (128 instances); the large one needs several. Each
+        // binding is checked by wgpu against the device's 8 KiB.
+        for total in [100, 3000, 100] {
+            let (list, mesh_of) = frame(total);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            gather.run(&device, &queue, &mut encoder, &pool, &list);
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(total) * INSTANCE_BYTES,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(
+                &gather.out,
+                0,
+                &read,
+                0,
+                u64::from(total) * INSTANCE_BYTES,
+            );
+            queue.submit([encoder.finish()]);
+            read.slice(..)
+                .map_async(wgpu::MapMode::Read, |res| res.expect("map"));
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+            read.unmap();
+            let got: Vec<u32> = bytes
+                .chunks(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            for s in 0..total {
+                let i = s % 100;
+                let want = [
+                    i,
+                    0x1111_0000 | i,
+                    0x2222_0000 | i,
+                    0x3333_0000 | i,
+                    0,
+                    0,
+                    0,
+                    list.materials[s as usize],
+                    0,
+                    0,
+                    0,
+                    mesh_of[s as usize],
+                    i * 5 + 2,
+                    i * 7 + 3,
+                    0xFFFF_0000 | i,
+                ];
+                let at = s as usize * 16;
+                assert_eq!(&got[at..at + 16], &want[..], "slot {s}");
+            }
+        }
     }
 
     #[test]
