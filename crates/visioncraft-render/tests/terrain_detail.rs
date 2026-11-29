@@ -1,6 +1,7 @@
 //! A detail texture per terrain layer (`terrain.set_layer_detail`; terrain.wgsl `terrain_detail`):
-//! what it shows, that it costs nothing where it is not, and that it is skipped altogether
-//! without one, by pixel statistics on any adapter (CI's software one included). With
+//! what it shows, that it tints its own layer only, that it costs nothing where it is not, and
+//! that it is skipped altogether without one, by pixel statistics on any adapter (CI's software
+//! one included). With
 //! `VISIONCRAFT_TERRAIN_DETAIL_PNG=<dir>` the pictures of the visual check are written there.
 
 use std::path::PathBuf;
@@ -201,11 +202,42 @@ fn grass(size: u32) -> Image {
     }
 }
 
+/// A map of one grey.
+fn flat(size: u32, value: u8) -> Image {
+    Image {
+        width: size,
+        height: size,
+        rgba: [value, value, value, 255].repeat((size * size) as usize),
+    }
+}
+
+/// A map that is white on a border `border` texels wide and black inside.
+fn white_border(size: u32, border: u32) -> Image {
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let c = if x < border || y < border || x >= size - border || y >= size - border {
+                255
+            } else {
+                0
+            };
+            rgba.extend([c, c, c, 255]);
+        }
+    }
+    Image {
+        width: size,
+        height: size,
+        rgba,
+    }
+}
+
 /// The maps of the test scene, uploaded once.
 struct Maps {
     sand: visioncraft_render::TextureId,
     sand_n: visioncraft_render::TextureId,
     grass: visioncraft_render::TextureId,
+    flat: visioncraft_render::TextureId,
+    border: visioncraft_render::TextureId,
 }
 
 fn maps(r: &mut Renderer) -> Maps {
@@ -214,6 +246,8 @@ fn maps(r: &mut Renderer) -> Maps {
         sand: s.upload(r, ColorSpace::Srgb, true),
         sand_n: s_n.upload(r, ColorSpace::Linear, true),
         grass: grass(256).upload(r, ColorSpace::Srgb, true),
+        flat: flat(4, 160).upload(r, ColorSpace::Srgb, true),
+        border: white_border(256, 2).upload(r, ColorSpace::Srgb, true),
     }
 }
 
@@ -246,6 +280,34 @@ fn two_layers(m: &Maps, detail: Option<TerrainDetail>) -> Vec<TerrainLayer> {
             ..TerrainLayer::default()
         },
     ]
+}
+
+/// The detail of the own-layer test: the white-border map tiled over 4 km, so the ground of
+/// the picture lies within the map's white border, and the detail is white there. The map's mean
+/// is far below a quarter, so white over it clamps at the ratio's 4 on any adapter: the detail
+/// scales its layer's colour by 4 wherever it has not faded (the eye is within 24 m). Colour
+/// only.
+fn four_times(m: &Maps) -> TerrainDetail {
+    TerrainDetail {
+        base_color_map: Some(m.border),
+        normal_map: None,
+        tile_m: 4096.0,
+        strength: 1.0,
+        fade_m: 40.0,
+    }
+}
+
+/// Two layers as `two_layers`, the sand tinted red (`red`, 0, 0) and the lawn green (0, 1, 0):
+/// the sand adds no green and the lawn no red. The sand's map is flat and it has no normal map,
+/// so its area is one colour (the sky's specular aside) and the band between the two layers is
+/// told from it by the red channel.
+fn red_green(m: &Maps, detail: Option<TerrainDetail>, red: f32) -> Vec<TerrainLayer> {
+    let mut layers = two_layers(m, detail);
+    layers[0].base_color = [red, 0.0, 0.0, 1.0];
+    layers[0].base_color_map = Some(m.flat);
+    layers[0].normal_map = None;
+    layers[1].base_color = [0.0, 1.0, 0.0, 1.0];
+    layers
 }
 
 fn add_chunk(
@@ -306,6 +368,60 @@ fn differing(a: &[u8], b: &[u8], w: u32, (x0, y0, x1, y1): Rect, tol: u8) -> usi
         }
     }
     n
+}
+
+/// Mean of channel `c` over a rectangle.
+fn channel_mean(px: &[u8], w: u32, (x0, y0, x1, y1): Rect, c: usize) -> f32 {
+    let mut sum = 0.0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            sum += px[((y * w + x) * 4 + c as u32) as usize] as f32;
+        }
+    }
+    sum / ((x1 - x0) * (y1 - y0)) as f32
+}
+
+/// The pixels where both layers show, per row of the base picture: those whose channel `c`
+/// lies a quarter to three quarters of the way from the row's lawn (RIGHT) to its sand (LEFT).
+fn band(px: &[u8], w: u32, c: usize) -> Vec<usize> {
+    let mut v = Vec::new();
+    for y in LEFT.1..LEFT.3 {
+        let row = |r: Rect| channel_mean(px, w, (r.0, y, r.2, y + 1), c);
+        let (lawn, sand) = (row(RIGHT), row(LEFT));
+        let way = |t: f32| (lawn + t * (sand - lawn)).round().clamp(0.0, 255.0) as u8;
+        for x in 0..w {
+            let value = px[((y * w + x) * 4 + c as u32) as usize];
+            if way(0.25) <= value && value <= way(0.75) {
+                v.push((y * w + x) as usize);
+            }
+        }
+    }
+    v
+}
+
+/// How many of `pixels` have channel `c` of two pictures more than `tol` apart, and by how
+/// much at most.
+fn moved(pixels: &[usize], a: &[u8], b: &[u8], c: usize, tol: u8) -> (usize, u8) {
+    let mut n = 0;
+    let mut worst = 0;
+    for &p in pixels {
+        let d = a[p * 4 + c].abs_diff(b[p * 4 + c]);
+        n += (d > tol) as usize;
+        worst = worst.max(d);
+    }
+    (n, worst)
+}
+
+/// A picture as RGBA8 PNG.
+fn save_png(dir: &std::path::Path, name: &str, (w, h): (u32, u32), px: &[u8]) {
+    let file = std::fs::File::create(dir.join(format!("td_{name}.png"))).expect("png file");
+    let mut enc = png::Encoder::new(file, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .expect("png header")
+        .write_image_data(px)
+        .expect("png data");
 }
 
 /// The scene: 20 x 20 m of flat ground, sand left and lawn right. The camera stands on the
@@ -394,14 +510,7 @@ fn a_detail_shows_near_the_eye_only_where_its_layer_is() {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("pictures dir");
         for (name, px) in [("test_base", &base), ("test_with", &with)] {
-            let file = std::fs::File::create(dir.join(format!("td_{name}.png"))).expect("png");
-            let mut enc = png::Encoder::new(file, W, H);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            enc.write_header()
-                .expect("png header")
-                .write_image_data(px)
-                .expect("png data");
+            save_png(&dir, name, (W, H), px);
         }
     }
     // (A pixel away from the sand may move by one step: bloom and FXAA reach over the line.)
@@ -426,6 +535,69 @@ fn a_detail_shows_near_the_eye_only_where_its_layer_is() {
     );
 }
 
+const RED: usize = 0;
+const GREEN: usize = 1;
+
+/// A detail tints its own layer only. Red sand (x < 0) carrying a detail that scales its
+/// colour by 4 blends with green lawn (x >= 0) without one. Where both layers show (the band
+/// between the areas, row by row: the pixels whose red lies a quarter to three quarters of the
+/// way from the row's lawn to its sand), the picture is the one of sand tinted 4 by hand, with
+/// no detail at all: the lawn's share of the green channel does not move, while the detail
+/// shows in the red. The plain base is no reference for the green channel: the tone map (AgX)
+/// mixes the channels, a third to a half of the red's change shows in the green. Without the
+/// fix the detail scaled the whole blend, the lawn's share included: green x (1 + 3 x share)
+/// in the band.
+#[test]
+fn a_detail_tints_its_own_layer_only() {
+    let mut r = renderer(W, H);
+    let m = maps(&mut r);
+    scene(&mut r);
+    let near = near_camera(W as f32 / H as f32);
+    let base = shot(&mut r, &red_green(&m, None, 1.0), near);
+    let by_hand = shot(&mut r, &red_green(&m, None, 4.0), near);
+    let with = shot(&mut r, &red_green(&m, Some(four_times(&m)), 1.0), near);
+
+    let band = band(&base, W, RED);
+    let (green_moved, green_worst) = moved(&band, &by_hand, &with, GREEN, 1);
+    let (red_changed, red_worst) = moved(&band, &base, &with, RED, 1);
+    let (sand, lawn) = (
+        channel_mean(&base, W, LEFT, RED),
+        channel_mean(&base, W, RIGHT, RED),
+    );
+    eprintln!(
+        "band: {} pixels (red: sand {:.0}, lawn {:.0}); green: {green_moved} pixels moved by \
+         more than one step, at most {green_worst}; red: {red_changed} pixels changed, at most \
+         {red_worst}",
+        band.len(),
+        sand,
+        lawn
+    );
+    if let Some(dir) = std::env::var_os("VISIONCRAFT_TERRAIN_DETAIL_PNG") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("pictures dir");
+        for (name, px) in [
+            ("own_base", &base),
+            ("own_by_hand", &by_hand),
+            ("own_with", &with),
+        ] {
+            save_png(&dir, name, (W, H), px);
+        }
+    }
+    assert!(band.len() > 300, "the band has {} pixels", band.len());
+    assert_eq!(
+        green_moved,
+        0,
+        "the lawn's share of the band: {green_moved} of {} pixels' green moved by more than one \
+         step (at most {green_worst})",
+        band.len()
+    );
+    assert!(
+        red_changed > band.len() / 3,
+        "the detail does not show in the band: {red_changed} of {} pixels' red changed",
+        band.len()
+    );
+}
+
 /// The visual check: a sand terrain near and far, and a steep slope, with and without the
 /// detail (written as PNGs when `VISIONCRAFT_TERRAIN_DETAIL_PNG` names a directory).
 #[test]
@@ -445,6 +617,8 @@ fn terrain_detail_pictures() {
         sand: s.upload(&mut r, ColorSpace::Srgb, true),
         sand_n: s_n.upload(&mut r, ColorSpace::Linear, true),
         grass: grass(64).upload(&mut r, ColorSpace::Srgb, true),
+        flat: flat(4, 160).upload(&mut r, ColorSpace::Srgb, true),
+        border: white_border(64, 1).upload(&mut r, ColorSpace::Srgb, true),
     };
     let mat = chunk_mat(&mut r);
     let one = |detail| {
@@ -457,16 +631,7 @@ fn terrain_detail_pictures() {
             ..TerrainLayer::default()
         }]
     };
-    let save = |name: &str, px: &[u8]| {
-        let file = std::fs::File::create(dir.join(format!("td_{name}.png"))).expect("png file");
-        let mut enc = png::Encoder::new(file, w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header()
-            .expect("png header")
-            .write_image_data(px)
-            .expect("png data");
-    };
+    let save = |name: &str, px: &[u8]| save_png(&dir, name, (w, h), px);
     // Flat sand: standing on it, and from 80 m.
     let flat = demo::terrain_chunk(
         Vec2::new(-20.0, -20.0),
