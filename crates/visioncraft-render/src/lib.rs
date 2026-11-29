@@ -4645,7 +4645,6 @@ impl Renderer {
             lods_ms = stage.elapsed().as_secs_f64() * 1000.0;
         }
         let mut cascades = self.cascades();
-        self.stale_moved(&cascades);
         // Reuse the camera-centred last cascade while it still covers us.
         let last = cascades.count - 1;
         let cached = cascades.margin > 0.0;
@@ -4662,6 +4661,8 @@ impl Renderer {
                 passes = passes.max(layer as usize + 1);
             }
         }
+        // The moved items' shadow maps, judged with the camera's view and the reflections'.
+        self.stale_moved(&cascades, &planar, passes);
         // A view of this frame shades from the far cascade where the moved items left their
         // shadows (`far_dirty`): the far map is drawn again this frame.
         if cached && self.far_dirty.is_some() && self.far_dirty_sampled(&cascades, &planar, passes)
@@ -6493,6 +6494,11 @@ impl Renderer {
     ///   cascade would shade only through its gap has that map drawn instead (`shaded_from`),
     ///   not the far one. While the sun moves a stale middle map keeps its alternate frames,
     ///   and nothing is sealed through its gap;
+    /// * a cascade (not the far one) a planar reflection of the frame shades the moved shadow
+    ///   from (`planar[..passes]`, the camera's mirrored view: no cascade after the first is
+    ///   sealed there) is marked too, whatever the camera's own view says of it: a floating
+    ///   mover above the view, seen in the water, keeps the maps its mirror image samples
+    ///   fresh;
     /// * the cached far cascade, when the view spares it: the shadow's reach goes into
     ///   `far_dirty`, and the frame one of its views samples it in draws the far map
     ///   (`far_dirty_sampled`), so a clip that played behind the camera leaves no ghost once
@@ -6503,7 +6509,7 @@ impl Renderer {
     /// plays near the eye leaves the cached far cascade alone, where every map used to be thrown
     /// away each frame. The scene changing for another reason drops them all beforehand
     /// (`invalidate_shadows`).
-    fn stale_moved(&mut self, cascades: &shadow::Cascades) {
+    fn stale_moved(&mut self, cascades: &shadow::Cascades, planar: &[(usize, f32)], passes: usize) {
         if self.reached.is_empty() {
             return;
         }
@@ -6521,6 +6527,14 @@ impl Renderer {
         let drawn_when_stale = self.draws_stale_middle();
         let mut cover: [bool; shadow::MAX_CASCADES] =
             std::array::from_fn(|c| self.covers_now(c, cascades, self.view));
+        // The planar reflections of the frame (each its plane's height) shade the same maps
+        // with the camera's mirrored view, in which no cascade after the first is sealed
+        // (`shade_view`): a shadow one of them can sample from a cascade has it redrawn,
+        // whatever the camera's own view says of it.
+        let mut reflections = [None; water::MAX_PLANES as usize];
+        for (slot, &(_, h)) in reflections.iter_mut().zip(planar).take(passes) {
+            *slot = Some(self.shade_view(self.view * mirror_matrix(h), cascades));
+        }
         let mut reached = std::mem::take(&mut self.reached);
         for &(before, after, from) in &reached {
             let Some(was) = before.zip(after).map(|(a, b)| union(a, b)) else {
@@ -6541,7 +6555,13 @@ impl Renderer {
                     // come (`far_dirty_sampled`), and goes when the map is drawn all the same.
                     self.far_dirty = Some(self.far_dirty.map_or(shadow, |d| union(d, shadow)));
                 }
-                if self.shaded_from(&mut view, &mut cover, shadow, c, &cascades.splits) {
+                let reflected = c < last
+                    && reflections
+                        .iter()
+                        .flatten()
+                        .any(|v| v.shades_from(shadow, c, &cascades.splits));
+                if reflected || self.shaded_from(&mut view, &mut cover, shadow, c, &cascades.splits)
+                {
                     self.cascade_stale[c] = true;
                     if c < last && drawn_when_stale {
                         cover[c] = true;
@@ -9564,11 +9584,12 @@ mod tests {
     /// What the frame to come does with the moved items' bounds (`update_moved`, then
     /// `stale_moved` on its cascades), without rendering: the stale marks it leaves. The frame
     /// is counted as `render_part` counts it: which middle maps it draws is part of the marks.
+    /// Without a planar reflection (`render_part` hands `stale_moved` the frame's).
     fn stale_after(r: &mut Renderer) -> [bool; shadow::MAX_CASCADES] {
         r.update_moved();
         let cascades = r.cascades();
         r.frame += 1;
-        r.stale_moved(&cascades);
+        r.stale_moved(&cascades, &[], 0);
         r.frame -= 1;
         r.cascade_stale
     }
