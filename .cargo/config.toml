@@ -1,0 +1,3 @@
+# `cargo xtask <notes|appimage>`: the release tool of tools/release (docs/releasing.md).
+[alias]
+xtask = "run --quiet --locked -p release --"
