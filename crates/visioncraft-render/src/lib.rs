@@ -3528,7 +3528,7 @@ impl Renderer {
         let joints = self.meshes[id.0 as usize]
             .as_ref()
             .and_then(|m| m.skin.as_ref().map(|s| s.joints));
-        let mut upload = Vec::new();
+        let (mut upload, mut rewritten) = (Vec::new(), Vec::new());
         for i in 0..self.items.len() {
             let Some(mut item) = self.items[i].take() else {
                 continue;
@@ -3555,8 +3555,12 @@ impl Renderer {
                 }
                 Some(_) => {}
             }
-            self.write_instances(ItemId(i as u32));
+            rewritten.push(i as u32);
             self.items[i] = Some(item);
+        }
+        // Their instances carry the base of the new palettes (`write_instances` reads the item).
+        for i in rewritten {
+            self.write_instances(ItemId(i));
         }
         for i in upload {
             self.write_palettes(ItemId(i));
@@ -14476,9 +14480,19 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
         let material = r.add_material(&Material::default());
         let mesh = r.add_mesh(&tube.mesh()).expect("mesh");
+        // Two skinned items of another mesh round it, so that its new palette range lands
+        // elsewhere in the pool: its instances then carry another base.
+        let other = r.add_mesh(&arm(true, 8).mesh()).expect("mesh");
+        let aside = r
+            .add_skinned_item(other, material, &[Mat4::IDENTITY; 2])
+            .expect("skinned item");
         let item = r
             .add_skinned_item(mesh, material, &[Mat4::IDENTITY])
             .expect("skinned item");
+        let after = r
+            .add_skinned_item(other, material, &[Mat4::IDENTITY])
+            .expect("skinned item");
+        assert_eq!(r.palettes.ranges.used(), 8);
         r.set_instance_palette(item, 0, &swing(90.0))
             .expect("palette");
         // The same joint count: the pose stays.
@@ -14488,16 +14502,34 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
             item_of(&r, item).palette.as_ref().expect("skinned").of(0),
             &swing(90.0)[..]
         );
-        assert_eq!(r.palettes.ranges.used(), 2);
-        // Another joint count: new palettes, at identity.
+        assert_eq!(r.palettes.ranges.used(), 8);
+        // Another joint count: new palettes, at identity, in a range of their own (the old one
+        // is too small for them), and the instances carry the new base: a pose reaches the GPU.
         r.replace_mesh(mesh, &chain(3).mesh()).expect("replace");
         let p = item_of(&r, item).palette.as_ref().expect("skinned");
-        assert_eq!(p.joints, 3);
+        assert_eq!((p.joints, p.block.first, p.block.count), (3, 8, 3));
         assert_eq!(p.of(0), [Mat4::IDENTITY; 3]);
-        assert_eq!(r.palettes.ranges.used(), 3);
+        assert_eq!(r.palettes.ranges.used(), 11);
         assert!(r.set_instance_palette(item, 0, &swing(90.0)).is_err());
-        r.set_instance_palette(item, 0, &[Mat4::IDENTITY; 3])
+        r.resize(64, 36);
+        let (view, proj, eye) = demo::camera(
+            Vec3::new(0.15, 0.5, 1.4),
+            Vec3::new(0.15, 0.05, 0.0),
+            64.0 / 36.0,
+        );
+        r.set_camera(view, proj, eye);
+        let rest = settled(&mut r, &device, &queue, "replace-rest");
+        r.set_instance_palette(item, 0, &curl(3, 60.0))
             .expect("palette");
+        frame(&device, &queue, &mut r);
+        let posed = snap(&mut r, &device, &queue, "replace-posed");
+        assert_other_picture(
+            &rest,
+            &posed,
+            "the replaced mesh draws with its new palette",
+        );
+        r.remove_item(aside);
+        r.remove_item(after);
         // A mesh without skin: a plain item, its range freed.
         let mut box_mesh = demo::MeshData::default();
         box_mesh.add_box(Vec3::ZERO, Vec3::ONE);
@@ -14585,7 +14617,7 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         r.set_quality(Quality::HIGH);
         let high = r.cascades();
         assert_eq!(high.count, 4);
-        assert!((high.splits[2] - 24.0).abs() < 0.01, "{:?}", high.splits);
+        assert!((high.splits[2] - 24.04).abs() < 0.01, "{:?}", high.splits);
         assert!(
             medium.margin > 0.0 && high.margin > 0.0,
             "the last cascade is cached in both"

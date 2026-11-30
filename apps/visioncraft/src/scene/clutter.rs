@@ -674,6 +674,7 @@ pub(super) fn make_meshes(r: &mut Renderer) -> Vec<(MeshId, MaterialId)> {
                 face_ids: None,
                 uvs: None,
                 wind: None,
+                skin: None,
             };
             if let Ok(m) = r.add_mesh(&mesh) {
                 let mat = r.add_material(&visioncraft_render::Material {
