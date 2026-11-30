@@ -373,11 +373,13 @@ fn space(id: &str, a: &Fields) -> Result<Space, String> {
 }
 
 /// `query.part_pose {object, t?, space?}`: for each plant the object names, the matrix of every
-/// moving part at clock time `t` (the session's clock), column-major, 16 numbers. In `world`
-/// (the default) as the window draws it: the plant's `placement` (scale, then Y rotation, then
-/// translation, under the growth of the years shown) times the part's matrix in model space; in
-/// `model` that matrix on its own. Each plant tells its `placement`, to compose or invert.
-/// Only the plants the window draws are reached (the building rule, the sea, a hidden layer).
+/// moving part at clock time `t` (the session's clock), column-major, 16 numbers, and the name
+/// of each (its node's name in the file: for a model with a skin the parts are its joints, found
+/// by name). In `world` (the default) as the window draws it: the plant's `placement` (scale,
+/// then Y rotation, then translation, under the growth of the years shown) times the part's
+/// matrix in model space; in `model` that matrix on its own. Each plant tells its `placement`,
+/// to compose or invert. Only the plants the window draws are reached (the building rule, the
+/// sea, a hidden layer).
 pub(crate) fn part_pose(host: &mut dyn Host, id: &str, params: &Value) -> Result<Value, String> {
     let a = Fields::new(id, "parameter", Some(params), &["object", "t", "space"])?;
     let target = target(id, a.required_str("object")?)?;
@@ -437,6 +439,11 @@ pub(crate) fn part_pose(host: &mut dyn Host, id: &str, params: &Value) -> Result
             Space::World => pose.iter().map(|m| mul(&placement, m)).collect(),
             Space::Model => pose.to_vec(),
         };
+        // What each part is called, one per part: its node's name in the file, a joint's for a
+        // skin (empty for a node without one, or where the host does not say).
+        let names: Vec<&str> = (0..parts.len())
+            .map(|i| animation.nodes.get(i).map_or("", |(_, name)| name.as_str()))
+            .collect();
         out.push(json!({
             "plant": plant.number,
             "asset": plant.asset,
@@ -444,6 +451,7 @@ pub(crate) fn part_pose(host: &mut dyn Host, id: &str, params: &Value) -> Result
             "posed": !played.is_empty(),
             "clips": played.iter().map(|p| rig.clips[p.clip].name.clone()).collect::<Vec<_>>(),
             "parts": parts,
+            "names": names,
         }));
     }
     Ok(json!({ "object": target.name(), "t": t, "space": space.name(), "plants": out }))

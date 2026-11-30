@@ -372,9 +372,12 @@ catalogue asset as `user:<id>`. `object.remove` is refused while a planting uses
 
 A model with animations (glTF node animation: parts that turn, slide or tilt on keyframes) lists
 its clips with `query.clips {"model": "user:uo1"}`: `{clips: [{name, duration_s, channels}],
-warnings}`, the channel count of each and what was left out of the file's animations and why (a
-malformed channel: the model still loads); a model that stands still answers `{"clips": [],
-"warnings": []}`. A catalogue asset is asked by its id, and its clips are those of its first
+warnings, skin}`, the channel count of each and what was left out of the file's animations and
+why (a malformed channel: the model still loads); a model that stands still answers `{"clips":
+[], "warnings": [], "skin": null}`. `skin` is `{joints, influences_max}` for a model with a
+skin (glTF "Skins", a character whose meshes are posed by their joints: the clips move the
+joints, the mesh follows on the GPU; `influences_max` is the most influences a vertex has in the
+file, more than four are cut to the four largest, which `warnings` says). A catalogue asset is asked by its id, and its clips are those of its first
 level of detail. That level also poses every level of the asset, so `warnings` has a line for
 each other level whose file is at hand and differs from the first: a node the first level has no
 bone for (that part is drawn at rest), a clip that is missing there or lasts another length (the
@@ -399,7 +402,9 @@ ends holds its last pose until `model.stop_clip {"object": "g4", "clip"?: ...}` 
 without `clip`; a planting stops the clips on each of its objects too, an object that
 is not drawn any more is stopped too, and one object of a
 planting that plays as a whole cannot be stopped alone: stop the planting). `query.part_pose {"object": "g4", "t"?: ..., "space"?: ...}` reads the pose back: per object the matrix (column-major, 16 numbers) of every moving part at time `t`, the
-clips on it composed as they are drawn. Only the objects the window draws are reached: one the
+clips on it composed as they are drawn, and `names`, the node name of each part in the order of
+`parts` (for a skinned model these are its joints: `hand_r` is `parts[i]` where `names[i]` is
+`hand_r`). Only the objects the window draws are reached: one the
 building rule, the sea or a hidden layer leaves out is missing, and naming it (`g4#7`) is an
 error that says why (it stands inside a building, it is under the sea, its layer is hidden). By default (`"space": "world"`) each
 matrix is the one the window draws the part with: the plant's `placement` (also in the answer:

@@ -10,6 +10,9 @@
 // shadows and the depth pre-pass move with the leaves; vs_depth and vs_main
 // compute the clip position with the same function, so @invariant makes the
 // forward pass's depth equal to the pre-pass (cutout draws test Equal).
+// The skinned twins of the three (vs_depth_skinned, vs_shadow_skinned,
+// vs_main_skinned) start from one function more, `skinned_world`, so a posed
+// vertex lies at the same depth in every pass.
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -32,6 +35,13 @@ struct DepthIn {
     @location(6) m1: vec4<f32>,
     @location(7) m2: vec4<f32>,
     @location(8) m3: vec4<f32>,
+}
+
+// A skinned mesh's joints and weights per vertex (lib.rs `Mesh::skin`), the skin stream of the
+// skinned pipelines in vertex slot 3: four u16 joints as u32, four u16 unorm weights as f32.
+struct SkinIn {
+    @location(9) joints: vec4<u32>,
+    @location(10) weights: vec4<f32>,
 }
 
 // Frame resources next to the globals (group 0; the environment cube and
@@ -167,6 +177,31 @@ fn world_normal(m: mat4x4<f32>, normal: vec3<f32>) -> vec3<f32> {
     return cof * normal;
 }
 
+// ---- skinning ---------------------------------------------------------------
+
+// The palette base a skinned instance carries (lib.rs `write_instances`): the index of its
+// palette's first matrix in common.wgsl `palettes`, in the bits of `m3.w` (`model` leaves it).
+fn palette_base(m3: vec4<f32>) -> u32 {
+    return bitcast<u32>(m3.w);
+}
+
+// A skinned mesh vertex on its way through the passes: posed by its instance's palette
+// (common.wgsl `skin`), placed by the instance's matrix as every vertex is (`animated_world`: a
+// skinned mesh has no wind), with its normal in world space. `vs_depth_skinned`,
+// `vs_shadow_skinned` and `vs_main_skinned` all start here, so the depth pre-pass and the
+// forward pass compute a skinned vertex's clip position with the same expression in the same
+// order (`@invariant`; cutout materials test Equal against it).
+struct Posed {
+    world: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+fn skinned_world(v: VertexIn, s: SkinIn) -> Posed {
+    let m = model(v.m0, v.m1, v.m2, v.m3);
+    let posed = skin(v.position, v.normal, s.joints, s.weights, palette_base(v.m3));
+    return Posed(animated_world(posed.position, v.wind, m, true), world_normal(m, posed.normal));
+}
+
 // ---- alpha ------------------------------------------------------------------
 
 // Cutout alpha with the mip-level rescale of Ben Golus, "Anti-aliased Alpha
@@ -200,6 +235,19 @@ fn vs_depth(v: DepthIn) -> DepthOut {
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
     out.uv = v.uv;
     out.world = world;
+    out.material_id = instance_material(v.m1);
+    return out;
+}
+
+// The skinned twin of `vs_depth` (lib.rs `Pipe::Skinned`): the same stage on the vertex
+// `skinned_world` poses.
+@vertex
+fn vs_depth_skinned(v: VertexIn, s: SkinIn) -> DepthOut {
+    var out: DepthOut;
+    let posed = skinned_world(v, s);
+    out.clip = g.view_proj * vec4<f32>(posed.world, 1.0);
+    out.uv = v.uv;
+    out.world = posed.world;
     out.material_id = instance_material(v.m1);
     return out;
 }
@@ -326,6 +374,18 @@ fn vs_shadow(v: DepthIn) -> DepthOut {
     return out;
 }
 
+// The skinned twin of `vs_shadow` (a skinned mesh has no wind to animate).
+@vertex
+fn vs_shadow_skinned(v: VertexIn, s: SkinIn) -> DepthOut {
+    var out: DepthOut;
+    let posed = skinned_world(v, s);
+    out.clip = cascade.view_proj * vec4<f32>(posed.world, 1.0);
+    out.uv = v.uv;
+    out.world = posed.world;
+    out.material_id = instance_material(v.m1);
+    return out;
+}
+
 // Kept minimal (shadow maps are where foliage overdraw is worst): no edge
 // fade.
 @fragment
@@ -383,6 +443,21 @@ fn vs_main(v: VertexIn) -> Varying {
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
     out.normal = world_normal(m, v.normal);
+    out.face = v.face;
+    out.uv = v.uv;
+    out.material_id = instance_material(v.m1);
+    out.mesh_id = instance_mesh(v.m2);
+    return out;
+}
+
+// The skinned twin of `vs_main` (forward, transparent, glass and the planar reflection).
+@vertex
+fn vs_main_skinned(v: VertexIn, s: SkinIn) -> Varying {
+    let posed = skinned_world(v, s);
+    var out: Varying;
+    out.clip = g.view_proj * vec4<f32>(posed.world, 1.0);
+    out.world = posed.world;
+    out.normal = posed.normal;
     out.face = v.face;
     out.uv = v.uv;
     out.material_id = instance_material(v.m1);

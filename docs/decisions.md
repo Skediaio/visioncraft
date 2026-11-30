@@ -1,0 +1,119 @@
+# Decisions
+
+What was decided for VisionCraft, why, what was rejected instead, and when to look at it again.
+One dated section per decision, newest first.
+
+## Skinning reads its joint palettes in the vertex stage, and poses normals as it poses positions
+
+*Decided 30 November 2026 (v14), written down on the lane's review (v14c).*
+
+**What.** Two things about GPU skinning (`Renderer::add_skinned_item`) that are not obvious from
+the code.
+
+*(a) The palettes are one read-only storage buffer, read in the **vertex stage** (group 0,
+binding 9 of every pass's globals).* That is core WebGPU only. WebGPU's compatibility mode, the
+subset that runs on OpenGL ES 3.1 and D3D11, gives `maxStorageBuffersInVertexStage` a default of
+zero (restriction 18 of the gpuweb proposal: GLES 3.1 allows no storage blocks in a vertex
+shader, and many devices in the field have none), so the globals' bind group layout does not
+validate there; and on wgpu's own GLES backend the buffer only exists where the driver reports
+vertex storage blocks (`DownlevelFlags::VERTEX_STORAGE`). The binding is in every renderer's
+layout, skinned items or not: **VisionCraft needs a core WebGPU implementation** (Chromium on
+Vulkan, Metal or D3D12), on every page it is embedded in.
+
+*(b) A skinned normal is `normalize(sum_k w_k * mat3(P[j_k]) * n)`: the palette matrix is
+applied to the normal as it is, with **no inverse transpose**.* This assumes rigid joints (a
+rotation and a translation each: GameCraft's skeleton) and a uniform scale in the palette. Under
+a shear or a non-uniform scale in a joint matrix the positions are right and the normals are
+not (too long or short across the squash), so the shading of a squashed part is off.
+
+**Why.** *(a)* One storage binding in group 0 costs no pipeline a fifth bind group and lets the
+gathered batches draw a whole crowd in one call, whatever joints each character is on. The
+alternatives are worse: palettes as instance attributes (a joint matrix is four `vec4`: 296
+attributes for GameCraft's 74 joints, where a vertex layout allows 16), or a uniform buffer
+with a dynamic offset per character, which is one draw per instance. *(b)* One WGSL function (`skin`) poses a vertex for the depth
+pre-pass, the shadow passes and the forward pass with the same expression in the same order
+(`@invariant` depth, the forward pass's Equal test). An inverse transpose would be three more
+matrix multiplies per joint per vertex in each of them, or a second matrix per joint uploaded,
+for a difference no rigid skeleton can show.
+
+**Rejected.** *(a)* A uniform buffer per character with dynamic offsets (no batching);
+conditional layouts for compatibility mode (a second renderer to keep and to test on hardware
+nobody here has). *(b)* A 3x3 inverse transpose per joint in the palette (twice the bytes and
+the uploads); the inverse in the vertex stage (a 4x4 inverse per joint per vertex).
+
+**Revisit when** *(a)* a compatibility-mode device (an old Android phone, a school PC without
+D3D12) must show the scene at all: the layout can be made without binding 9 where
+`max_storage_buffers_in_vertex_stage` is zero, and characters then draw unskinned or not at all;
+*(b)* a host poses a joint with a non-uniform scale or a shear that shows (a squash-and-stretch
+rig): `MeshSkin` can grow an optional normal matrix per joint, which `skin` uses when the
+stream says so.
+
+## Skinned items stay out of the cached far shadow cascade and out of the snow cover map
+
+*Decided 30 November 2026 (v14), agreed with GameCraft; the snow cover map added the same day
+on the lane's review (v14c).*
+
+**What.** A skinned item (`Renderer::add_skinned_item`: a character posed on the GPU by a joint
+palette per instance, `set_instance_palette`) casts a shadow into every cascade but the cached
+far one. With the default camera and the 80 m shadow distance, that is up to 24 m from the eye at
+HIGH and ULTRA (four cascades, splits at 4.4, 10.3 and 24 m) and up to 21 m at MEDIUM and LOW
+(two cascades, the first to 21.4 m). Beyond that a walking character has no shadow. The item is
+in no snow cover map either (the top-down depth map of what stands over the ground round the
+eye, which keeps the snow off the ground under things): a character leaves the snow under it
+as it was.
+
+**Why.** Both maps are kept from frame to frame and drawn again only when something reaches
+into them: the far cascade when the camera leaves its margin, the sun moves or the scene
+changes; the cover map when something over its square moves. It is the expensive cascade (its
+map holds the whole scene), and the cover map is drawn for every frame a mover crosses its
+square. A character's palette changes with every frame it animates, so a skinned item in either
+map would have it redrawn every animated frame. At far-cascade distance a character's shadow is
+a few texels wide, and the dry patch of ground under a character is a metre or two, under its
+own feet.
+
+**Rejected.** Drawing skinned items into the far map or the cover map every frame (the map's
+cost on every animated frame); redrawing every n-th frame for them (a shadow or a dry patch that
+trails a walking character).
+
+**Revisit when** playtests show a missing far shadow that matters (a large creature, a low sun
+throwing a long shadow), or when a stand-in caster of a few unskinned blobs, as trees have
+(`set_item_shadow_caster`), could shadow at distance; and when a character that stands still
+for a while should clear the snow under it (the cover map could take a skinned item whose
+palette did not change since the last time it was drawn).
+
+## A skinned mesh is posed in the space of its node, and shows its finest level at every distance
+
+*Decided 30 November 2026 (v14b).*
+
+**What.** A glTF mesh with a skin (glTF 2.0, "Skins") keeps its vertices in bind space, as the
+file has them. The scene draws each skinned mesh of a model as one `Renderer::add_skinned_item`,
+an instance per placement, whose instance matrix is the placement through the mesh node's
+transform; while a clip plays it writes each instance's palette with `set_instance_palette`:
+`inverse(node) * global(joint) * inverse bind`, per joint (`visioncraft_core::keyframes::palette`).
+The node's transform cancels, as glTF ignores it for a skinned mesh: the joints alone place the
+vertices. The rest pose (no clip, or stopped) is the palette of the joints at their rest
+transforms, the identity where the file was bound where it rests. The joints are nodes of the
+rig: a clip moves them as any node, and `query.part_pose` names them. A skinned catalogue asset
+draws the skinned meshes of its finest resident level at every distance; its rigid parts keep
+their levels of detail.
+
+**Why.** One item per skinned mesh makes several placements of a model instances, and
+`set_instance_palette` is the renderer's per-frame path: nothing is sorted, no shadow cache is
+dropped, one buffer write per item per frame. Vertices in bind space keep the loader's contract
+(positions as in the file), and for a file bound under its node the rest palette is the identity:
+an item is at rest the moment it is made, with nothing written. A skinned item has one level of
+detail in the renderer (v14: no dissolve, no impostor, drawn as itself at every distance), so the
+skinned meshes of several levels of one asset would all be drawn at once: the finest resident one
+is drawn alone.
+
+**Rejected.** Posing on the CPU, vertex by vertex (a buffer upload per frame per mesh, and no
+use of the GPU skinning the renderer has). `set_skinned_instances` every frame (a scene change:
+the bounds again and every shadow cache dropped, once a frame). Folding the mesh node's
+transform into the vertices at load (the rest palette would not be the identity, and a node
+moved after binding would drag the mesh, which glTF says it must not).
+
+**Revisit when** the renderer grows a skinned item with levels (several skinned meshes at
+distances, chosen per cell as `add_lod_item` does), when a host wants walking characters that
+carry their palette along (`set_skinned_instances` per frame for a crowd), or when a file binds
+a mesh in a frame other than its node's and its rest bounds (taken under the node) are seen to
+be off.
