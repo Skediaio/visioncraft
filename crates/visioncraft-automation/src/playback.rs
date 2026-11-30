@@ -439,11 +439,10 @@ pub(crate) fn part_pose(host: &mut dyn Host, id: &str, params: &Value) -> Result
             Space::World => pose.iter().map(|m| mul(&placement, m)).collect(),
             Space::Model => pose.to_vec(),
         };
-        // What each part is called: its node's name in the file, a joint's for a skin.
-        let names: Vec<&str> = animation
-            .nodes
-            .iter()
-            .map(|(_, name)| name.as_str())
+        // What each part is called, one per part: its node's name in the file, a joint's for a
+        // skin (empty for a node without one, or where the host does not say).
+        let names: Vec<&str> = (0..parts.len())
+            .map(|i| animation.nodes.get(i).map_or("", |(_, name)| name.as_str()))
             .collect();
         out.push(json!({
             "plant": plant.number,
