@@ -81,6 +81,7 @@ fn hinge() -> Animation {
         warnings: Vec::new(),
         // Its origin 50 cm above its lowest point: the window raises it by as much.
         rest_low_y: Some(-0.5),
+        ..Default::default()
     }
 }
 

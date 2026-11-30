@@ -8,13 +8,17 @@
 //! nothing here, is left out with a warning ([`Glb::animation_warnings`]): the model still
 //! loads, as a file without that animation would. Only broken geometry refuses a file.
 //! [`Glb::rest_prims`] draws such a model whole at its rest pose.
+//!
+//! A model with a skin (glTF 2.0, "Skins") keeps its skinned meshes in bind space
+//! ([`Glb::skins`]): their joints are nodes of the rig, moved by the clips, and the scene poses
+//! the vertices on the GPU by a joint palette per frame (`visioncraft_core::keyframes::palette`).
 
 use glam::{Mat3, Mat4, Vec3};
 use gltf::accessor::{DataType, Dimensions};
 use gltf::animation::Property;
 use gltf::scene::Transform;
 use std::collections::{HashMap, HashSet};
-use visioncraft_core::keyframes::{self, Channel, Clip, Interpolation, Path, Trs};
+use visioncraft_core::keyframes::{self, Channel, Clip, Interpolation, Matrix, Path, Trs};
 use visioncraft_core::playback;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +98,62 @@ pub struct AnimatedPart {
     /// nodes in the file, so a parent may have a higher index than its child: nothing may
     /// assume parents come first.
     pub parent: Option<usize>,
+}
+
+/// The most joints a skin may have: what the renderer's palette holds
+/// (`visioncraft_render::MAX_JOINTS`).
+const MAX_JOINTS: usize = 256;
+
+/// A primitive of a skinned mesh (glTF 2.0, "Skins"): a primitive with `JOINTS_0` and
+/// `WEIGHTS_0` on a node that has a skin. Its triangles are in bind space, as the file has
+/// them: the node's own transform is not applied (glTF ignores it for a skinned mesh; the scene
+/// draws them through the node's transform and poses them on the GPU by a joint palette).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinnedPrim {
+    pub material: usize,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    /// Per vertex: the joints that move it, indices into [`Skin::joints`].
+    pub joints: Vec<[u16; 4]>,
+    /// Per vertex: their weights, 0 or more, summing to about 1 (normalised on upload). A
+    /// vertex with more than four influences in the file keeps the four largest, renormalised.
+    pub weights: Vec<[f32; 4]>,
+}
+
+/// The skinned meshes under one node: where the node has them, and their primitives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinnedMesh {
+    /// The node the skinned mesh hangs under, and its name (empty without one).
+    pub node: usize,
+    pub name: String,
+    /// The node's transform in model space in the file (at rest): what its vertices are drawn
+    /// through, as the instance matrix. The node's own transform moves nothing of a skinned
+    /// mesh (glTF): the joint palettes are in this space too ([`Self::space_inverse`]), so the
+    /// two cancel and the joints alone place the vertices.
+    pub space: Matrix,
+    /// [`Self::space`] inverted: what every palette starts from.
+    pub space_inverse: Matrix,
+    pub prims: Vec<SkinnedPrim>,
+}
+
+/// A skin (glTF 2.0, "Skins"): the joints its meshes are bound to, and how.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Skin {
+    /// Its name in the file (empty without one): what a warning calls it by.
+    pub name: String,
+    /// The joints by their index among [`Glb::parts`] (the rig): the nodes the clips move.
+    pub joints: Vec<usize>,
+    /// Per joint, its inverse bind matrix (column-major): a vertex of bind space into the
+    /// joint's space at the bind pose. The identity without `inverseBindMatrices`, as the
+    /// specification says.
+    pub inverse_bind: Vec<Matrix>,
+    /// The most influences (a weight above 0) a vertex has in the file. More than four are cut
+    /// to the four largest, renormalised, and said in [`Glb::animation_warnings`].
+    pub influences_max: usize,
+    /// The skinned meshes bound to it.
+    pub meshes: Vec<SkinnedMesh>,
 }
 
 /// The key a level of detail's moving part is matched by: its node's name without a trailing
@@ -211,8 +271,13 @@ pub struct Glb {
     /// without an animation nothing of which can play (see `animation_warnings`).
     pub clips: Vec<Clip>,
     /// What was left out of the animations and why: a malformed channel, an animation that
-    /// moves nothing here. Empty for most files.
+    /// moves nothing here; a skin with more than four influences a vertex (cut to the four
+    /// largest), a primitive on a skinned node without skin attributes (bound to its first
+    /// joint, as glTF defaults it). Empty for most files.
     pub animation_warnings: Vec<String>,
+    /// The skins a node with a mesh uses, by their index in the file (the others are empty).
+    /// Empty without skins.
+    pub skins: Vec<Skin>,
 }
 
 impl Glb {
@@ -229,8 +294,9 @@ impl Glb {
         })
     }
 
-    /// The clips, what was left out of them, and the bones they move ([`Self::rig`]), and
-    /// where the model's lowest point is at rest (what an imported object is raised by).
+    /// The clips, what was left out of them, the bones they move ([`Self::rig`]) and the glTF
+    /// node of each, the skin, and where the model's lowest point is at rest (what an imported
+    /// object is raised by).
     pub fn animation(&self) -> playback::Animation {
         let rest = self.rest_prims();
         playback::Animation {
@@ -240,12 +306,23 @@ impl Glb {
             rest_low_y: playback::lowest_y(
                 rest.iter().flat_map(|p| p.positions.iter()).map(|q| q[1]),
             ),
+            nodes: self.nodes(),
+            // The first skin with a mesh: what `query.clips` tells of.
+            skin: self
+                .skins
+                .iter()
+                .find(|s| !s.meshes.is_empty())
+                .map(|s| playback::SkinInfo {
+                    joints: s.joints.len(),
+                    influences_max: s.influences_max,
+                }),
         }
     }
 
-    /// The node of each moving part, as [`Self::parts`] have it: the glTF node's index in the
-    /// file and its name. What the parts of a level of detail are matched to the first level's
-    /// by ([`match_level`]), for the pose and for `query.clips`' warnings.
+    /// The node of each bone of the rig, as [`Self::parts`] have it: the glTF node's index in
+    /// the file and its name. What the parts of a level of detail are matched to the first
+    /// level's by ([`match_level`]), for the pose and for `query.clips`' warnings, and what a
+    /// joint is called in `query.part_pose`.
     pub fn nodes(&self) -> Vec<(usize, String)> {
         self.parts
             .iter()
@@ -260,7 +337,7 @@ impl Glb {
     /// so that a clip can move them.
     /// Nothing moves in most models: then these are `prims` themselves, not a copy.
     pub fn rest_prims(&self) -> std::borrow::Cow<'_, [Prim]> {
-        if self.parts.is_empty() {
+        if self.parts.is_empty() && self.skins.is_empty() {
             return std::borrow::Cow::Borrowed(&self.prims);
         }
         let mut out = self.prims.clone();
@@ -284,8 +361,43 @@ impl Glb {
                 );
             }
         }
+        // A skinned mesh at rest lies in bind space under its node, where the file has it. Its
+        // triangles are wound for the node's transform (turned where the node mirrors), and
+        // `merge` turns them for it again: so back to the file's winding first.
+        for (prim, space) in self
+            .skins
+            .iter()
+            .flat_map(|s| &s.meshes)
+            .flat_map(|m| m.prims.iter().map(move |p| (p, &m.space)))
+        {
+            let indices = if Mat4::from_cols_array(space).determinant() < 0.0 {
+                turned(&prim.indices)
+            } else {
+                prim.indices.clone()
+            };
+            merge(
+                &mut out,
+                prim.material,
+                &prim.positions,
+                &prim.normals,
+                &prim.uvs,
+                &indices,
+                Mat4::from_cols_array(space),
+            );
+        }
         std::borrow::Cow::Owned(out)
     }
+}
+
+/// The triangles of `indices` with their winding turned (every second and third corner
+/// swapped): what a transform that mirrors does to them.
+fn turned(indices: &[u32]) -> Vec<u32> {
+    indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|t| [t[0], t[2], t[1]])
+        .collect()
 }
 
 fn smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
@@ -650,6 +762,310 @@ where
     (clips, warnings)
 }
 
+const IDENTITY: Matrix = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+/// What [`floats`] checks of an accessor before the crate's reader is trusted with it, for an
+/// element of `item` bytes: not sparse, in an embedded buffer view that holds every element,
+/// packed with a byte stride of at least the element, not empty.
+fn view_of<'a, 's, F>(accessor: gltf::Accessor<'a>, item: usize, data: F) -> Result<(), String>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    if accessor.sparse().is_some() {
+        return Err("sparse, which is not read here".into());
+    }
+    let Some(view) = accessor.view() else {
+        return Err("in no buffer view".into());
+    };
+    if data(view.buffer()).is_none() {
+        return Err("in a buffer that is not embedded".into());
+    }
+    if accessor.count() == 0 {
+        return Err("empty".into());
+    }
+    let stride = view.stride().unwrap_or(item);
+    if stride < item {
+        return Err(format!("packed with a byteStride of {stride} under {item}"));
+    }
+    let need =
+        accessor.offset() as u64 + stride as u64 * (accessor.count() as u64 - 1) + item as u64;
+    if need > view.length() as u64 {
+        return Err("beyond their buffer view".into());
+    }
+    Ok(())
+}
+
+/// The 4x4 matrices of an accessor, column-major as glTF stores them, or a message.
+fn matrices<'a, 's, F>(accessor: gltf::Accessor<'a>, data: F) -> Result<Vec<Matrix>, String>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    if accessor.dimensions() != Dimensions::Mat4 || accessor.data_type() != DataType::F32 {
+        return Err(format!(
+            "{:?} of {:?}, not floating-point MAT4",
+            accessor.dimensions(),
+            accessor.data_type()
+        ));
+    }
+    view_of(accessor.clone(), 64, data.clone())?;
+    let mut out = Vec::with_capacity(accessor.count());
+    for m in gltf::accessor::Iter::<[[f32; 4]; 4]>::new(accessor, data)
+        .ok_or("beyond their buffer view")?
+    {
+        let mut flat = [0.0; 16];
+        for (at, c) in m.iter().flatten().zip(&mut flat) {
+            *c = *at;
+        }
+        out.push(flat);
+    }
+    Ok(out)
+}
+
+/// The joints of a `JOINTS_n` accessor: four a vertex, each an unsigned byte or an unsigned
+/// short (what glTF allows), or a message.
+fn joints_of<'a, 's, F>(accessor: gltf::Accessor<'a>, data: F) -> Result<Vec<[u16; 4]>, String>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    if accessor.dimensions() != Dimensions::Vec4 {
+        return Err(format!("{:?}, not Vec4", accessor.dimensions()));
+    }
+    let read = |accessor: gltf::Accessor<'a>, item: usize| view_of(accessor, item, data.clone());
+    match accessor.data_type() {
+        DataType::U8 => {
+            read(accessor.clone(), 4)?;
+            Ok(gltf::accessor::Iter::<[u8; 4]>::new(accessor, data)
+                .ok_or("beyond their buffer view")?
+                .map(|v| v.map(u16::from))
+                .collect())
+        }
+        DataType::U16 => {
+            read(accessor.clone(), 8)?;
+            Ok(gltf::accessor::Iter::<[u16; 4]>::new(accessor, data)
+                .ok_or("beyond their buffer view")?
+                .collect())
+        }
+        other => Err(format!(
+            "{other:?}, not an unsigned byte or an unsigned short"
+        )),
+    }
+}
+
+/// The weights of a `WEIGHTS_n` accessor: four a vertex, 0 or more. Floats as they are; a
+/// normalised unsigned byte or short scaled to 0..1, as glTF normalises them.
+fn weights_of<'a, 's, F>(accessor: gltf::Accessor<'a>, data: F) -> Result<Vec<[f32; 4]>, String>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    if accessor.dimensions() != Dimensions::Vec4 {
+        return Err(format!("{:?}, not Vec4", accessor.dimensions()));
+    }
+    let beyond = || "beyond their buffer view".to_string();
+    macro_rules! weights {
+        ($t:ty, $item:expr, $scale:expr) => {{
+            view_of(accessor.clone(), $item, data.clone())?;
+            Ok(gltf::accessor::Iter::<[$t; 4]>::new(accessor, data)
+                .ok_or_else(beyond)?
+                .map(|v| v.map(|c| f32::from(c) / $scale))
+                .collect())
+        }};
+    }
+    match accessor.data_type() {
+        DataType::F32 => weights!(f32, 16, 1.0),
+        DataType::U8 => weights!(u8, 4, 255.0),
+        DataType::U16 => weights!(u16, 8, 65535.0),
+        other => Err(format!(
+            "{other:?}, not floats, an unsigned byte or an unsigned short"
+        )),
+    }
+}
+
+/// How a primitive of a skinned mesh is bound: per vertex its four joints and weights, the most
+/// influences (a weight above 0) a vertex has in the file, and whether any was cut. A vertex
+/// with more than four keeps its four largest influences, renormalised. A primitive without
+/// skin attributes is bound to joint 0 alone, as glTF defaults it (said in `warnings`). A
+/// malformed accessor, a weight that is negative or not finite, or a joint the skin has not
+/// is broken geometry: a message.
+fn bind<'a, 's, F>(
+    p: &gltf::Primitive<'a>,
+    vertices: usize,
+    joints: usize,
+    data: F,
+    warnings: &mut Vec<String>,
+    what: &str,
+) -> Result<(Vec<[u16; 4]>, Vec<[f32; 4]>, usize, bool), String>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    use gltf::mesh::Semantic;
+    if p.get(&Semantic::Joints(0)).is_none() && p.get(&Semantic::Weights(0)).is_none() {
+        warnings.push(format!(
+            "{what}: a primitive without JOINTS_0 and WEIGHTS_0 is bound to joint 0 alone, as glTF defaults it"
+        ));
+        return Ok((
+            vec![[0; 4]; vertices],
+            vec![[1.0, 0.0, 0.0, 0.0]; vertices],
+            1,
+            false,
+        ));
+    }
+    // JOINTS_0 with WEIGHTS_0, JOINTS_1 with WEIGHTS_1, ...: complete sets only.
+    let mut sets = Vec::new();
+    for n in 0..8 {
+        match (p.get(&Semantic::Joints(n)), p.get(&Semantic::Weights(n))) {
+            (None, None) => break,
+            (Some(j), Some(w)) => sets.push((n, j, w)),
+            (Some(_), None) => return Err(format!("{what}: JOINTS_{n} without WEIGHTS_{n}")),
+            (None, Some(_)) => return Err(format!("{what}: WEIGHTS_{n} without JOINTS_{n}")),
+        }
+    }
+    let mut all: Vec<Vec<(u16, f32)>> = vec![Vec::new(); vertices];
+    for (n, j, w) in sets {
+        let joints =
+            joints_of(j, data.clone()).map_err(|e| format!("{what}: its JOINTS_{n} are {e}"))?;
+        let weights =
+            weights_of(w, data.clone()).map_err(|e| format!("{what}: its WEIGHTS_{n} are {e}"))?;
+        if joints.len() != vertices || weights.len() != vertices {
+            return Err(format!(
+                "{what}: its skin attributes differ in length from its positions"
+            ));
+        }
+        for (v, (j, w)) in all.iter_mut().zip(joints.iter().zip(&weights)) {
+            for k in 0..4 {
+                if w[k] != 0.0 {
+                    v.push((j[k], w[k]));
+                }
+            }
+        }
+    }
+    let (mut most, mut cut) = (1, false);
+    let (mut out_joints, mut out_weights) =
+        (Vec::with_capacity(vertices), Vec::with_capacity(vertices));
+    let mut influences = Vec::new();
+    for v in &mut all {
+        if let Some((_, w)) = v.iter().find(|(_, w)| !w.is_finite() || *w < 0.0) {
+            return Err(format!(
+                "{what}: a skin weight is {w}: negative or not finite"
+            ));
+        }
+        most = most.max(v.len());
+        influences.clear();
+        influences.append(v);
+        if influences.len() > 4 {
+            cut = true;
+            influences.sort_by(|a, b| b.1.total_cmp(&a.1));
+            influences.truncate(4);
+            let sum: f32 = influences.iter().map(|x| x.1).sum();
+            if sum > 0.0 {
+                for x in &mut influences {
+                    x.1 /= sum;
+                }
+            }
+        }
+        let (mut j, mut w) = ([0; 4], [0.0; 4]);
+        for (k, (jj, ww)) in influences.iter().enumerate() {
+            if *jj as usize >= joints {
+                return Err(format!(
+                    "{what}: a vertex hangs on joint {jj} of a skin with {joints} joints"
+                ));
+            }
+            j[k] = *jj;
+            w[k] = *ww;
+        }
+        out_joints.push(j);
+        out_weights.push(w);
+    }
+    Ok((out_joints, out_weights, most, cut))
+}
+
+/// A skin as a warning names it: by its name, or by its index alone without one.
+fn named_skin(skin: &Skin) -> String {
+    if skin.name.is_empty() {
+        "the skin".to_string()
+    } else {
+        format!("the skin `{}`", skin.name)
+    }
+}
+
+/// A node as a warning names it: by its name and index, or by its index alone without one.
+fn named(node: gltf::Node) -> String {
+    match node.name() {
+        Some(name) => format!("node `{name}` ({})", node.index()),
+        None => format!("node {}", node.index()),
+    }
+}
+
+/// The skins a node with a mesh uses: their joints and inverse bind matrices, by their index
+/// in the file (a skin no such node uses is empty). The joints are glTF nodes here; [`parse`]
+/// names the parts by them. More joints than a palette holds, an inverse bind matrix accessor
+/// that is not one matrix per joint or not finite: a message, as broken geometry is.
+fn read_skins<'a, 's, F>(doc: &'a gltf::Document, data: F) -> Result<Vec<Skin>, String>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    let mut skins = vec![Skin::default(); doc.skins().count()];
+    for skin in doc.skins() {
+        let name = skin.name().unwrap_or_default().to_string();
+        let called = |what: &str| {
+            if name.is_empty() {
+                format!("the skin {what} ({})", skin.index())
+            } else {
+                format!("the skin `{name}` ({})", skin.index())
+            }
+        };
+        let used = doc
+            .nodes()
+            .any(|n| n.skin().is_some_and(|s| s.index() == skin.index()));
+        if !used {
+            continue;
+        }
+        let joints: Vec<usize> = skin.joints().map(|n| n.index()).collect();
+        if joints.is_empty() {
+            return Err(format!("{} has no joints", called("")));
+        }
+        if joints.len() > MAX_JOINTS {
+            return Err(format!(
+                "{} has {} joints: at most {MAX_JOINTS}, what a joint palette holds",
+                called(""),
+                joints.len()
+            ));
+        }
+        let inverse_bind = match skin.inverse_bind_matrices() {
+            // Without them the matrices were applied to the vertices already.
+            None => vec![IDENTITY; joints.len()],
+            Some(accessor) => {
+                let matrices = matrices(accessor, data.clone())
+                    .map_err(|e| format!("{}: its inverse bind matrices are {e}", called("")))?;
+                if matrices.len() != joints.len() {
+                    return Err(format!(
+                        "{} has {} joints but {} inverse bind matrices",
+                        called(""),
+                        joints.len(),
+                        matrices.len()
+                    ));
+                }
+                if matrices.iter().flatten().any(|c| !c.is_finite()) {
+                    return Err(format!(
+                        "{}: an inverse bind matrix is not finite",
+                        called("")
+                    ));
+                }
+                matrices
+            }
+        };
+        skins[skin.index()] = Skin {
+            name,
+            joints,
+            inverse_bind,
+            influences_max: 0,
+            meshes: Vec::new(),
+        };
+    }
+    Ok(skins)
+}
+
 /// Where the walk is: the node, its matrix in model space, and when it lies under a part, that
 /// part and the matrix from the part's node down to the node's parent.
 type Frame<'a> = (gltf::Node<'a>, Mat4, Option<(usize, Mat4)>);
@@ -708,10 +1124,15 @@ pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
         .or_else(|| doc.scenes().next())
         .ok_or("the file has no scene")?;
     let (tree, reached) = tree_of(doc, scene.clone())?;
-    let (mut clips, animation_warnings) = read_clips(doc, &tree, &reached, data);
+    let (mut clips, mut animation_warnings) = read_clips(doc, &tree, &reached, data);
+    let mut skins = read_skins(doc, data)?;
+    let mut cut = vec![false; skins.len()];
+    // The joints are nodes of the rig too: the clips move them, and they pose the skinned
+    // meshes, whether or not a clip moves them.
     let moved: HashSet<usize> = clips
         .iter()
         .flat_map(|c| c.channels.iter().map(|ch| ch.node))
+        .chain(skins.iter().flat_map(|s| s.joints.iter().copied()))
         .collect();
     let kept = kept_nodes(doc, &tree, &moved);
     let part_of: HashMap<usize, usize> = kept.iter().enumerate().map(|(i, n)| (*n, i)).collect();
@@ -756,6 +1177,9 @@ pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
         let Some(mesh) = node.mesh() else {
             continue;
         };
+        // A node with a skin: its mesh is skinned, its primitives in bind space whatever the
+        // node's transform is (glTF ignores it for a skinned mesh).
+        let skin = node.skin().map(|s| s.index());
         for p in mesh.primitives() {
             if p.mode() != gltf::mesh::Mode::Triangles {
                 continue;
@@ -784,6 +1208,65 @@ pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
                 return Err("vertex attributes differ in length".into());
             }
             let material = p.material().index().unwrap_or(default_material);
+            if let Some(si) = skin {
+                let (joints, weights, most, was_cut) = bind(
+                    &p,
+                    pos.len(),
+                    skins[si].joints.len(),
+                    data.clone(),
+                    &mut animation_warnings,
+                    &named(node.clone()),
+                )?;
+                skins[si].influences_max = skins[si].influences_max.max(most);
+                cut[si] |= was_cut;
+                let entry = match skins[si].meshes.iter().position(|m| m.node == node.index()) {
+                    Some(i) => i,
+                    None => {
+                        // Drawn through the node's transform, the palette in its space: both
+                        // need the inverse.
+                        let inverse = model_xf.inverse();
+                        if model_xf.determinant() == 0.0
+                            || inverse.to_cols_array().iter().any(|c| !c.is_finite())
+                        {
+                            return Err(format!(
+                                "{} of a skinned mesh has a transform that cannot be inverted",
+                                named(node.clone())
+                            ));
+                        }
+                        skins[si].meshes.push(SkinnedMesh {
+                            node: node.index(),
+                            name: node.name().unwrap_or_default().to_string(),
+                            space: model_xf.to_cols_array(),
+                            space_inverse: inverse.to_cols_array(),
+                            prims: Vec::new(),
+                        });
+                        skins[si].meshes.len() - 1
+                    }
+                };
+                // The node's transform is the instance matrix: a node that mirrors turns the
+                // winding, as `merge` does for a plain mesh.
+                let indices = if model_xf.determinant() < 0.0 {
+                    turned(&indices)
+                } else {
+                    indices
+                };
+                skins[si].meshes[entry].prims.push(SkinnedPrim {
+                    material,
+                    positions: pos,
+                    normals,
+                    uvs,
+                    indices,
+                    joints,
+                    weights,
+                });
+                continue;
+            }
+            if p.get(&gltf::mesh::Semantic::Joints(0)).is_some() {
+                animation_warnings.push(format!(
+                    "{}: a primitive with skin attributes on a node without a skin is drawn unskinned, where its node has it",
+                    named(node.clone())
+                ));
+            }
             match into {
                 Some(part) => merge(
                     &mut parts[part].prims,
@@ -802,14 +1285,37 @@ pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
     for part in &mut parts {
         part.prims.retain(|p| !p.indices.is_empty());
     }
-    if out.prims.is_empty() && parts.iter().all(|p| p.prims.is_empty()) {
+    if out.prims.is_empty()
+        && parts.iter().all(|p| p.prims.is_empty())
+        && skins.iter().all(|s| s.meshes.is_empty())
+    {
         return Err("the file has no triangles".into());
     }
     out.parts = parts;
-    // The channels now name parts instead of nodes.
+    // The channels and the skins' joints now name parts instead of nodes.
     for ch in clips.iter_mut().flat_map(|c| c.channels.iter_mut()) {
         ch.node = part_of[&ch.node];
     }
+    for joint in skins.iter_mut().flat_map(|s| s.joints.iter_mut()) {
+        *joint = part_of[joint];
+    }
+    for (skin, cut) in skins.iter().zip(cut) {
+        if cut {
+            animation_warnings.push(format!(
+                "{}: up to {} influences a vertex; the four largest are kept, renormalised",
+                named_skin(skin),
+                skin.influences_max
+            ));
+        }
+    }
+    let used = skins.iter().filter(|s| !s.meshes.is_empty()).count();
+    if used > 1 {
+        animation_warnings.push(format!(
+            "the file has {used} skins: `skin` of query.clips tells of the first"
+        ));
+    }
+    skins.retain(|s| !s.meshes.is_empty());
+    out.skins = skins;
     out.clips = clips;
     out.animation_warnings = animation_warnings;
     Ok(out)
@@ -1052,6 +1558,7 @@ pub(crate) mod tests {
         meshes: Vec<Value>,
         materials: Vec<Value>,
         animations: Vec<Value>,
+        skins: Vec<Value>,
     }
 
     impl Builder {
@@ -1068,17 +1575,23 @@ pub(crate) mod tests {
             }
         }
 
-        /// `bytes` as an accessor of `component` values, `ty` wide, over a new buffer view,
-        /// with the `min` and `max` glTF asks of a position or a key time.
-        fn accessor(&mut self, component: u32, ty: &str, bytes: &[u8]) -> usize {
+        /// `bytes` as an accessor of `component` values (5126 float, 5123 unsigned short,
+        /// 5121 unsigned byte), `ty` wide, `normalized` or not, over a new buffer view, with
+        /// the `min` and `max` glTF asks of a position or a key time.
+        fn accessor(&mut self, component: u32, ty: &str, normalized: bool, bytes: &[u8]) -> usize {
             let width = match ty {
                 "SCALAR" => 1,
+                "VEC2" => 2,
                 "VEC3" => 3,
+                "MAT4" => 16,
                 _ => 4,
             };
-            // Floats are 4 bytes, 16-bit integers 2.
-            let wide = component == 5126;
-            let size = if wide { 4 } else { 2 };
+            // Floats are 4 bytes, 16-bit integers 2, bytes 1.
+            let size = match component {
+                5126 => 4,
+                5121 => 1,
+                _ => 2,
+            };
             while !self.bin.len().is_multiple_of(4) {
                 self.bin.push(0);
             }
@@ -1088,12 +1601,10 @@ pub(crate) mod tests {
                 .push(json!({"buffer": 0, "byteOffset": at, "byteLength": bytes.len()}));
             let values: Vec<f32> = bytes
                 .chunks_exact(size)
-                .map(|b| {
-                    if wide {
-                        f32::from_le_bytes(b.try_into().expect("four bytes"))
-                    } else {
-                        u16::from_le_bytes(b.try_into().expect("two bytes")) as f32
-                    }
+                .map(|b| match size {
+                    4 => f32::from_le_bytes(b.try_into().expect("four bytes")),
+                    2 => u16::from_le_bytes(b.try_into().expect("two bytes")) as f32,
+                    _ => u8::from_le_bytes(b.try_into().expect("one byte")) as f32,
                 })
                 .collect();
             // Per component the least and the greatest finite value (JSON carries no NaN).
@@ -1109,7 +1620,7 @@ pub(crate) mod tests {
             }
             self.accessors.push(json!({
                 "bufferView": self.views.len() - 1, "componentType": component,
-                "count": bytes.len() / size / width, "type": ty, "normalized": !wide,
+                "count": bytes.len() / size / width, "type": ty, "normalized": normalized,
                 "min": min, "max": max,
             }));
             self.accessors.len() - 1
@@ -1118,13 +1629,63 @@ pub(crate) mod tests {
         /// `v` as a float accessor of type `ty` (`SCALAR`, `VEC3` or `VEC4`); the accessor's index.
         pub(crate) fn floats(&mut self, ty: &str, v: &[f32]) -> usize {
             let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-            self.accessor(5126, ty, &bytes)
+            self.accessor(5126, ty, false, &bytes)
         }
 
         /// `v` as normalised 16-bit integers of type `ty` (a quantised rotation).
         pub(crate) fn shorts(&mut self, ty: &str, v: &[u16]) -> usize {
             let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-            self.accessor(5122, ty, &bytes)
+            self.accessor(5122, ty, true, &bytes)
+        }
+
+        /// `v` as unsigned bytes of type `ty`, `normalized` or not; the accessor's index.
+        pub(crate) fn bytes(&mut self, ty: &str, normalized: bool, v: &[u8]) -> usize {
+            self.accessor(5121, ty, normalized, v)
+        }
+
+        /// `v` as unsigned shorts of type `ty`, `normalized` or not; the accessor's index.
+        pub(crate) fn ushorts(&mut self, ty: &str, normalized: bool, v: &[u16]) -> usize {
+            let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+            self.accessor(5123, ty, normalized, &bytes)
+        }
+
+        /// A skin named `name`, its `joints` (nodes) bound with `inverse_bind` (column-major,
+        /// one per joint; the identity without); the skin's index.
+        pub(crate) fn skin(
+            &mut self,
+            name: &str,
+            joints: &[usize],
+            inverse_bind: Option<&[Matrix]>,
+        ) -> usize {
+            let mut skin = json!({"name": name, "joints": joints});
+            if let Some(m) = inverse_bind {
+                let flat: Vec<f32> = m.iter().flat_map(|m| m.iter().copied()).collect();
+                skin["inverseBindMatrices"] = json!(self.floats("MAT4", &flat));
+            }
+            self.skins.push(skin);
+            self.skins.len() - 1
+        }
+
+        /// A skinned mesh: one primitive of the triangles `positions` (three a triangle, in
+        /// order), every vertex bound by the attribute `sets` (`JOINTS_n` and `WEIGHTS_n`, as
+        /// accessor indices); the mesh's index.
+        pub(crate) fn skinned_mesh(
+            &mut self,
+            positions: &[[f32; 3]],
+            sets: &[(usize, usize)],
+        ) -> usize {
+            let a = self.floats(
+                "VEC3",
+                &positions.iter().flatten().copied().collect::<Vec<_>>(),
+            );
+            let mut attributes = json!({"POSITION": a});
+            for (n, &(joints, weights)) in sets.iter().enumerate() {
+                attributes[format!("JOINTS_{n}")] = json!(joints);
+                attributes[format!("WEIGHTS_{n}")] = json!(weights);
+            }
+            self.meshes
+                .push(json!({"primitives": [{"attributes": attributes, "material": 0}]}));
+            self.meshes.len() - 1
         }
 
         /// A triangle `p` as its own mesh with the first material; the mesh's index.
@@ -1208,6 +1769,9 @@ pub(crate) mod tests {
             });
             if !self.animations.is_empty() {
                 doc["animations"] = Value::Array(self.animations);
+            }
+            if !self.skins.is_empty() {
+                doc["skins"] = Value::Array(self.skins);
             }
             edit(&mut doc);
             pack(&doc, &self.bin)
@@ -2192,6 +2756,613 @@ pub(crate) mod tests {
         );
     }
 
+    // ---- skins ----
+
+    /// A translation, column-major.
+    fn translation(x: f32, y: f32, z: f32) -> Matrix {
+        let mut m = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        m[12..15].copy_from_slice(&[x, y, z]);
+        m
+    }
+
+    /// The bar's triangles, in bind space: two quads of 1 m by 25 cm along x, the seam at x = 1.
+    const BAR: [[f32; 3]; 12] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.25, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.25, 0.0],
+        [0.0, 0.25, 0.0],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 0.25, 0.0],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.25, 0.0],
+        [1.0, 0.25, 0.0],
+    ];
+
+    /// How each vertex of the bar is bound: the near half (x < 1) on joint 0, the seam (x = 1)
+    /// half by half, the far half (x > 1) on joint 1.
+    fn bar_binding(p: [f32; 3]) -> ([u16; 4], [f32; 4]) {
+        if p[0] < 1.0 {
+            ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+        } else if p[0] == 1.0 {
+            ([0, 1, 0, 0], [0.5, 0.5, 0.0, 0.0])
+        } else {
+            ([1, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+        }
+    }
+
+    fn flat16(v: &[[u16; 4]]) -> Vec<u16> {
+        v.iter().flatten().copied().collect()
+    }
+
+    fn flatf(v: &[[f32; 4]]) -> Vec<f32> {
+        v.iter().flatten().copied().collect()
+    }
+
+    /// A bar of two joints for the skin tests, its joints and weights written by `make_joints`
+    /// and `make_weights`: 2 m long, 25 cm tall, lying along x a metre above the ground. `base`
+    /// (node 0) is at (0, 1, 0), `tip` (node 1) is 1 m along x under it, and the mesh `bar`
+    /// (node 2) hangs under the base in bind space, its vertices from the origin. The near half
+    /// hangs on the base, the far half on the tip, the seam half by half; bound as a file binds
+    /// a mesh under its node, so that at rest every vertex is where the file has it (the base's
+    /// frame is the bar's, the tip's is 1 m along x: `inverse_bind` takes the bar's frame into
+    /// the joint's). One clip, `bend`, turns the tip a quarter about Z in a second: the far
+    /// half then points up from the seam.
+    pub(crate) fn bar_bound(
+        make_joints: impl Fn(&mut Builder, &[u16]) -> usize,
+        make_weights: impl Fn(&mut Builder, &[f32]) -> usize,
+    ) -> Builder {
+        let (joints, weights): (Vec<[u16; 4]>, Vec<[f32; 4]>) =
+            BAR.iter().map(|&p| bar_binding(p)).unzip();
+        let mut b = Builder::new("steel");
+        let j = make_joints(&mut b, &flat16(&joints));
+        let w = make_weights(&mut b, &flatf(&weights));
+        let mesh = b.skinned_mesh(&BAR, &[(j, w)]);
+        let base = b.node(json!({"name": "base", "translation": [0.0, 1.0, 0.0]}));
+        let tip = b.node(json!({"name": "tip", "translation": [1.0, 0.0, 0.0]}));
+        let bar = b.node(json!({"name": "bar", "mesh": mesh, "skin": 0}));
+        b.nodes[base]["children"] = json!([tip, bar]);
+        b.skin(
+            "skeleton",
+            &[base, tip],
+            Some(&[translation(0.0, 0.0, 0.0), translation(-1.0, 0.0, 0.0)]),
+        );
+        b.animation(
+            "bend",
+            tip,
+            "rotation",
+            "LINEAR",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, Q, Q],
+        );
+        b
+    }
+
+    /// The bar with its joints as unsigned shorts and its weights as floats.
+    pub(crate) fn bar() -> Builder {
+        bar_bound(
+            |b, v| b.ushorts("VEC4", false, v),
+            |b, v| b.floats("VEC4", v),
+        )
+    }
+
+    /// The loaded bar with its skin and its mesh.
+    struct LoadedBar {
+        g: Glb,
+    }
+
+    impl LoadedBar {
+        fn load(bytes: &[u8]) -> Self {
+            Self {
+                g: parse(bytes).unwrap(),
+            }
+        }
+        fn skin(&self) -> &Skin {
+            &self.g.skins[0]
+        }
+        fn mesh(&self) -> &SkinnedMesh {
+            &self.g.skins[0].meshes[0]
+        }
+        fn prim(&self) -> &SkinnedPrim {
+            &self.g.skins[0].meshes[0].prims[0]
+        }
+    }
+
+    /// A skinned bar loads with its joints as the rig (nodes without geometry), its mesh in bind
+    /// space under its node, and nothing of it as a rigid part.
+    #[test]
+    fn a_skinned_bar_is_read_in_bind_space_with_its_joints_in_the_rig() {
+        let bytes = bar().finish();
+        let b = LoadedBar::load(&bytes);
+        let g = &b.g;
+        assert!(g.prims.is_empty(), "nothing of it stands still");
+        assert_eq!(b.skin().name, "skeleton");
+        assert_eq!(g.skins.len(), 1);
+        // The joints are the rig: the base, the tip under it; neither has triangles.
+        assert_eq!(g.parts.iter().map(|p| p.node).collect::<Vec<_>>(), [0, 1]);
+        assert!(g.parts.iter().all(|p| p.prims.is_empty()));
+        assert_eq!((g.parts[0].parent, g.parts[1].parent), (None, Some(0)));
+        assert_eq!(g.parts[0].rest.translation, [0.0, 1.0, 0.0]);
+        assert_eq!(g.parts[1].rest.translation, [1.0, 0.0, 0.0]);
+        assert_eq!(g.nodes(), [(0, "base".to_string()), (1, "tip".to_string())]);
+        // The clip turns the tip.
+        assert_eq!(g.clips.len(), 1);
+        assert_eq!(
+            (g.clips[0].name.as_str(), g.clips[0].channels[0].node),
+            ("bend", 1)
+        );
+        let skin = b.skin();
+        assert_eq!(skin.joints, [0, 1], "the joints name parts");
+        assert_eq!(skin.influences_max, 2, "the seam is shared by two joints");
+        assert_eq!(
+            skin.inverse_bind,
+            [translation(0.0, 0.0, 0.0), translation(-1.0, 0.0, 0.0)]
+        );
+        assert_eq!(skin.meshes.len(), 1);
+        let mesh = b.mesh();
+        assert_eq!((mesh.node, mesh.name.as_str()), (2, "bar"));
+        assert_eq!(mesh.space, translation(0.0, 1.0, 0.0), "under the base");
+        assert_eq!(mesh.space_inverse, translation(0.0, -1.0, 0.0));
+        // In bind space: from the origin, as the file has the vertices.
+        let prim = b.prim();
+        assert_eq!(prim.material, 0);
+        assert_eq!(prim.positions, BAR.to_vec());
+        assert_eq!(prim.indices, (0..12).collect::<Vec<u32>>());
+        assert_eq!(prim.normals[0], [0.0, 0.0, 1.0], "computed, facing +Z");
+        let (joints, weights): (Vec<[u16; 4]>, Vec<[f32; 4]>) =
+            BAR.iter().map(|&p| bar_binding(p)).unzip();
+        assert_eq!(prim.joints, joints);
+        assert_eq!(prim.weights, weights);
+        assert!(
+            g.animation_warnings.is_empty(),
+            "{:?}",
+            g.animation_warnings
+        );
+        // The animation tells of the skin and names the bones.
+        let a = g.animation();
+        assert_eq!(
+            a.skin,
+            Some(playback::SkinInfo {
+                joints: 2,
+                influences_max: 2
+            })
+        );
+        assert_eq!(a.nodes, g.nodes());
+        assert_eq!(
+            a.rig.as_ref().map(|r| (r.rest.len(), r.parents.clone())),
+            Some((2, vec![None, Some(0)]))
+        );
+        // At rest the bar is where the file has it: a metre up, and as the flat loader draws it.
+        let rest = g.rest_prims();
+        assert_eq!(rest.len(), 1);
+        let ys: Vec<f32> = rest[0].positions.iter().map(|p| p[1]).collect();
+        assert_eq!(
+            ys,
+            [
+                1.0, 1.0, 1.25, 1.0, 1.25, 1.25, 1.0, 1.0, 1.25, 1.0, 1.25, 1.25
+            ]
+        );
+        assert!(rest[0].positions.iter().all(|p| p[2] == 0.0));
+        rest_is_flat(&bytes);
+    }
+
+    /// Joints are read as unsigned bytes or unsigned shorts, weights as floats or as normalised
+    /// bytes or shorts: the same binding, within the rounding of the file's precision.
+    #[test]
+    fn joints_are_bytes_or_shorts_and_weights_floats_or_normalised_integers() {
+        let reference = LoadedBar::load(&bar().finish());
+        let want = &reference.prim().weights;
+        let scaled = |v: &[f32], to: f32| -> Vec<u16> {
+            v.iter().map(|x| (x * to).round() as u16).collect()
+        };
+        let as_bytes = |v: &[u16]| -> Vec<u8> { v.iter().map(|x| *x as u8).collect() };
+        for (name, built) in [
+            (
+                "bytes and floats",
+                bar_bound(
+                    |b, v| b.bytes("VEC4", false, &as_bytes(v)),
+                    |b, v| b.floats("VEC4", v),
+                ),
+            ),
+            (
+                "shorts and normalised bytes",
+                bar_bound(
+                    |b, v| b.ushorts("VEC4", false, v),
+                    |b, v| b.bytes("VEC4", true, &as_bytes(&scaled(v, 255.0))),
+                ),
+            ),
+            (
+                "bytes and normalised shorts",
+                bar_bound(
+                    |b, v| b.bytes("VEC4", false, &as_bytes(v)),
+                    |b, v| b.ushorts("VEC4", true, &scaled(v, 65535.0)),
+                ),
+            ),
+        ] {
+            let got = LoadedBar::load(&built.finish());
+            assert_eq!(got.prim().joints, reference.prim().joints, "{name}");
+            let step = if name.contains("normalised bytes") {
+                1.0 / 255.0
+            } else {
+                1.0 / 65535.0
+            };
+            for (a, b) in got.prim().weights.iter().zip(want) {
+                for (x, y) in a.iter().zip(b) {
+                    assert!((x - y).abs() <= step + 1e-6, "{name}: {a:?} vs {b:?}");
+                }
+            }
+            assert!(got.g.animation_warnings.is_empty(), "{name}");
+        }
+    }
+
+    /// A vertex with more than four influences keeps its four largest, renormalised; the skin
+    /// says how many it had, and a warning says they were cut. Without inverse bind matrices
+    /// the identity is used, as the spec says.
+    #[test]
+    fn more_than_four_influences_keep_the_largest_four_with_a_warning() {
+        let mut b = Builder::new("steel");
+        // Five joints in a row, each a root: enough to hang a mesh on all of them.
+        let joints: Vec<usize> = (0..5)
+            .map(|i| b.node(json!({"name": format!("j{i}")})))
+            .collect();
+        let (mut j0, mut w0, mut j1, mut w1) = (
+            vec![[0u16; 4]; 12],
+            vec![[0.0f32; 4]; 12],
+            vec![[0u16; 4]; 12],
+            vec![[0.0f32; 4]; 12],
+        );
+        for v in 0..12 {
+            (j0[v], w0[v]) = bar_binding(BAR[v]);
+        }
+        // Vertex 5: five influences, the smallest of the first set: kept as it is.
+        j0[5] = [0, 1, 2, 3];
+        w0[5] = [0.4, 0.3, 0.2, 0.1];
+        j1[5] = [4, 0, 0, 0];
+        w1[5] = [0.05, 0.0, 0.0, 0.0];
+        // Vertex 6: the largest in the second set: sorted first, the smallest of the first set
+        // gone, the four renormalised (they summed to 0.95).
+        j0[6] = [0, 1, 2, 3];
+        w0[6] = [0.05, 0.3, 0.2, 0.1];
+        j1[6] = [4, 0, 0, 0];
+        w1[6] = [0.35, 0.0, 0.0, 0.0];
+        // Vertex 7: a second set that is all zero: four influences, nothing to cut.
+        j1[7] = [4, 0, 0, 0];
+        let a0 = b.ushorts("VEC4", false, &flat16(&j0));
+        let b0 = b.floats("VEC4", &flatf(&w0));
+        let a1 = b.ushorts("VEC4", false, &flat16(&j1));
+        let b1 = b.floats("VEC4", &flatf(&w1));
+        let mesh = b.skinned_mesh(&BAR, &[(a0, b0), (a1, b1)]);
+        b.node(json!({"name": "bar", "mesh": mesh, "skin": 0}));
+        b.skin("fan", &joints, None);
+        let g = parse(&b.finish()).unwrap();
+        let skin = &g.skins[0];
+        assert_eq!(skin.influences_max, 5);
+        assert_eq!(skin.inverse_bind, vec![translation(0.0, 0.0, 0.0); 5]);
+        assert_eq!(
+            skin.joints,
+            [0, 1, 2, 3, 4],
+            "the five joints, in file order"
+        );
+        let prim = &skin.meshes[0].prims[0];
+        assert_eq!((prim.joints[5], prim.weights[5]), (j0[5], w0[5]));
+        assert_eq!(prim.joints[6], [4, 1, 2, 3]);
+        for (got, want) in prim.weights[6].iter().zip([0.35, 0.3, 0.2, 0.1]) {
+            assert!((got - want / 0.95).abs() < 1e-6, "{:?}", prim.weights[6]);
+        }
+        assert_eq!((prim.joints[7], prim.weights[7]), (j0[7], w0[7]));
+        assert_eq!(prim.joints[0], [0, 0, 0, 0], "the rest as it was");
+        assert_eq!(
+            g.animation_warnings,
+            [
+                "the skin `fan`: up to 5 influences a vertex; the four largest are kept, renormalised"
+            ]
+        );
+        assert_eq!(g.animation().skin.map(|s| s.influences_max), Some(5));
+    }
+
+    /// A skin of 256 joints loads, one of 257 is refused with a clear error.
+    #[test]
+    fn a_skin_of_257_joints_is_refused() {
+        for (n, loads) in [(256, true), (257, false)] {
+            let mut b = Builder::new("steel");
+            let joints: Vec<usize> = (0..n).map(|_| b.node(json!({}))).collect();
+            let j = b.ushorts("VEC4", false, &vec![0u16; 4 * BAR.len()]);
+            let w = b.floats("VEC4", &flatf(&[[1.0, 0.0, 0.0, 0.0]; BAR.len()]));
+            let mesh = b.skinned_mesh(&BAR, &[(j, w)]);
+            b.node(json!({"mesh": mesh, "skin": 0}));
+            b.skin("many", &joints, None);
+            let r = parse(&b.finish());
+            if loads {
+                let g = r.unwrap_or_else(|e| panic!("256 joints load: {e}"));
+                assert_eq!(g.skins[0].joints.len(), 256);
+                assert_eq!(g.parts.len(), 256, "every joint is a node of the rig");
+            } else {
+                let e = r.expect_err("257 joints are refused");
+                assert!(
+                    e.contains("the skin `many` (0) has 257 joints: at most 256"),
+                    "{e}"
+                );
+            }
+        }
+    }
+
+    /// A primitive on a skinned node without skin attributes hangs on joint 0 alone, as glTF
+    /// defaults it; skin attributes on a node without a skin are drawn unskinned, where the
+    /// node has them. Both are said in the warnings.
+    #[test]
+    fn skin_attributes_and_skins_are_matched_with_a_warning() {
+        let mut b = Builder::new("steel");
+        let mesh = b.triangle(A);
+        let base = b.node(json!({"name": "base", "translation": [0.0, 1.0, 0.0]}));
+        let node = b.node(json!({"name": "tag", "mesh": mesh, "skin": 0}));
+        b.nodes[base]["children"] = json!([node]);
+        b.skin("s", &[base], None);
+        let g = parse(&b.finish()).unwrap();
+        assert_eq!(g.animation_warnings.len(), 1, "{:?}", g.animation_warnings);
+        assert!(
+            g.animation_warnings[0].contains(
+                "node `tag` (1): a primitive without JOINTS_0 and WEIGHTS_0 is bound to joint 0 alone"
+            ),
+            "{:?}",
+            g.animation_warnings
+        );
+        let mesh = &g.skins[0].meshes[0];
+        assert_eq!((mesh.node, mesh.space), (1, translation(0.0, 1.0, 0.0)));
+        assert_eq!(mesh.prims[0].joints, [[0; 4]; 3]);
+        assert_eq!(mesh.prims[0].weights, [[1.0, 0.0, 0.0, 0.0]; 3]);
+        assert_eq!(g.skins[0].influences_max, 1);
+        assert!(g.animation().skin.is_some());
+
+        // The bar's mesh on a node without a skin: a plain model, drawn unskinned.
+        let bytes = bar().finish_json(|j| {
+            j["nodes"][2].as_object_mut().unwrap().remove("skin");
+        });
+        let g = parse(&bytes).unwrap();
+        assert!(g.skins.is_empty(), "no skin is used");
+        // The bar is the base's rigid part (its node hangs under the base, which the clip's
+        // chain keeps), unskinned.
+        assert!(g.prims.is_empty());
+        assert_eq!(g.parts[0].prims.len(), 1);
+        assert_eq!(g.parts[0].prims[0].positions.len(), 12);
+        assert_eq!(g.animation_warnings.len(), 1, "{:?}", g.animation_warnings);
+        assert!(
+            g.animation_warnings[0].contains("on a node without a skin is drawn unskinned"),
+            "{:?}",
+            g.animation_warnings
+        );
+        assert!(g.animation().skin.is_none());
+        // The joints are still the rig (the clip moves the tip), and the rest is the flat
+        // loader's.
+        assert_eq!(g.parts.len(), 2);
+        rest_is_flat(&bytes);
+    }
+
+    /// A broken skin is refused, as broken geometry is: inverse bind matrices that are not one
+    /// per joint or not matrices, a joint the skin has not, a weight that is negative.
+    #[test]
+    fn a_broken_skin_is_refused() {
+        fn mat4(j: &Value) -> usize {
+            j["accessors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|a| a["type"] == "MAT4")
+                .unwrap()
+        }
+        type Edit = Box<dyn FnOnce(&mut Value)>;
+        let cases: Vec<(&str, Edit, &str)> = vec![
+            (
+                "one matrix for two joints",
+                Box::new(|j| {
+                    let i = mat4(j);
+                    j["accessors"][i]["count"] = json!(1)
+                }),
+                "2 joints but 1 inverse bind matrices",
+            ),
+            (
+                "not matrices",
+                Box::new(|j| {
+                    let i = mat4(j);
+                    j["accessors"][i]["type"] = json!("VEC4")
+                }),
+                "not floating-point MAT4",
+            ),
+        ];
+        for (what, edit, word) in cases {
+            let bytes = bar().finish_json(edit);
+            let e = refused(&bytes);
+            assert!(e.contains(word), "{what}: {e}");
+        }
+        // A vertex on a joint the skin has not: the far half on joint 5.
+        let b = bar_bound(
+            |b, v| {
+                let mut v = v.to_vec();
+                for k in 6..12 {
+                    v[4 * k] = 5;
+                }
+                b.ushorts("VEC4", false, &v)
+            },
+            |b, v| b.floats("VEC4", v),
+        );
+        let e = refused(&b.finish());
+        assert!(
+            e.contains("a vertex hangs on joint 5 of a skin with 2 joints"),
+            "{e}"
+        );
+        // A negative weight: the weights accessor (floats, VEC4) of the bar, its first value.
+        let mut b = bar_bound(
+            |b, v| b.ushorts("VEC4", false, v),
+            |b, v| b.floats("VEC4", v),
+        );
+        let a = b
+            .accessors
+            .iter()
+            .position(|a| a["componentType"] == 5126 && a["type"] == "VEC4")
+            .unwrap();
+        let view = b.accessors[a]["bufferView"].as_u64().unwrap() as usize;
+        let at = b.views[view]["byteOffset"].as_u64().unwrap() as usize;
+        b.bin[at..at + 4].copy_from_slice(&(-1.0f32).to_le_bytes());
+        let e = refused(&b.finish());
+        assert!(e.contains("a skin weight is -1"), "{e}");
+    }
+
+    /// A point through a glam matrix.
+    fn at(m: &Mat4, v: [f32; 3]) -> [f32; 3] {
+        m.transform_point3(Vec3::from(v)).to_array()
+    }
+
+    /// Two matrices agree within the rounding of the sine of 45 degrees.
+    fn close(a: Mat4, b: Mat4) -> bool {
+        a.to_cols_array()
+            .iter()
+            .zip(b.to_cols_array())
+            .all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    /// The bar's palette at rest for its loaded skin: the identity, whichever frame its node
+    /// is in.
+    fn rest_palette(b: &LoadedBar) -> Vec<Matrix> {
+        let skin = &b.g.skins[0];
+        let rig = b.g.rig().unwrap();
+        let rest = keyframes::model_space(&rig.parents, &rig.rest);
+        keyframes::palette(
+            &b.mesh().space_inverse,
+            &keyframes::Skin {
+                joints: skin.joints.clone(),
+                inverse_bind: skin.inverse_bind.clone(),
+            },
+            |j| rest[skin.joints[j]],
+        )
+    }
+
+    /// A mesh node moved since the mesh was bound (turned, set down, mirrored) is where the bar
+    /// is drawn through and what its palette is made against: the palette undoes it, and the
+    /// joints alone place the vertices (glTF ignores the node's transform). A node that mirrors
+    /// turns the winding.
+    #[test]
+    fn a_transformed_mesh_node_is_kept_apart_from_the_skin() {
+        let plain = LoadedBar::load(&bar().finish());
+        assert!(
+            rest_palette(&plain)
+                .iter()
+                .all(|m| m == &translation(0.0, 0.0, 0.0)),
+            "as bound, at rest"
+        );
+        for (fields, flips) in [
+            (json!({"scale": [-1.0, 1.0, 1.0]}), true),
+            (
+                json!({"translation": [0.0, 0.0, 2.0], "rotation": [0.0, Q, 0.0, Q]}),
+                false,
+            ),
+        ] {
+            let bytes = bar().finish_json(|j| {
+                let node = j["nodes"][2].as_object_mut().unwrap();
+                for (k, v) in fields.as_object().unwrap() {
+                    node.insert(k.clone(), v.clone());
+                }
+            });
+            let b = LoadedBar::load(&bytes);
+            let xf = Mat4::from_cols_array(&b.mesh().space);
+            assert!(close(
+                Mat4::from_cols_array(&b.mesh().space_inverse) * xf,
+                Mat4::IDENTITY
+            ));
+            assert_eq!(
+                b.prim().indices[0..3],
+                if flips { [0, 2, 1] } else { [0, 1, 2] }
+            );
+            let palette = rest_palette(&b);
+            assert!(
+                palette.iter().all(|m| m != &translation(0.0, 0.0, 0.0)),
+                "the palette undoes the node's transform: {palette:?}"
+            );
+            // Through the node, a vertex is where it is without the node's transform.
+            for v in [7usize, 0] {
+                let got = at(
+                    &xf,
+                    keyframes::skinned(&palette, &b.prim().joints[v], &b.prim().weights[v], BAR[v]),
+                );
+                let want = at(&Mat4::from_cols_array(&plain.mesh().space), BAR[v]);
+                assert!(
+                    (got[0] - want[0]).abs() < 1e-4 && (got[1] - want[1]).abs() < 1e-4,
+                    "{got:?} vs {want:?}"
+                );
+            }
+            rest_is_flat(&bytes);
+        }
+    }
+
+    /// The palette of the loaded bar, from its rig, moves the far corner as the rig does by
+    /// hand: the clip's quarter turn takes the far bottom corner from (2, 1, 0) to (1, 2, 0)
+    /// in the model, the seam's top corner (1, 1.25, 0), shared half by half, to (0.875, 1.125,
+    /// 0); half way the far corner is at (1 + sqrt 2, 1 + sqrt 2, 0).
+    #[test]
+    fn the_palette_of_the_loaded_bar_moves_the_far_vertex_as_the_rig_does() {
+        let b = LoadedBar::load(&bar().finish());
+        let g = &b.g;
+        let skin = &g.skins[0];
+        let rig = g.rig().unwrap();
+        let bound = keyframes::Skin {
+            joints: skin.joints.clone(),
+            inverse_bind: skin.inverse_bind.clone(),
+        };
+        let space = Mat4::from_cols_array(&b.mesh().space);
+        let in_model = |palette: &[Matrix], v: usize| -> [f32; 3] {
+            at(
+                &space,
+                keyframes::skinned(palette, &b.prim().joints[v], &b.prim().weights[v], BAR[v]),
+            )
+        };
+        let near =
+            |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-4);
+        assert!(near(in_model(&rest_palette(&b), 7), [2.0, 1.0, 0.0]));
+        let mut sampler = keyframes::Sampler::default();
+        let plays = [keyframes::Played {
+            clip: 0,
+            start_s: 0.0,
+            looped: false,
+        }];
+        let pose = sampler.pose(&rig, &plays, 1.0);
+        let palette = keyframes::palette(&b.mesh().space_inverse, &bound, |j| pose[skin.joints[j]]);
+        // A joint's palette, drawn through the bar's frame, is its posed global times its
+        // inverse bind: the rig by hand.
+        for j in 0..2 {
+            assert!(close(
+                space * Mat4::from_cols_array(&palette[j]),
+                Mat4::from_cols_array(&keyframes::mul(&pose[j], &skin.inverse_bind[j]))
+            ));
+        }
+        assert!(
+            near(in_model(&palette, 7), [1.0, 2.0, 0.0]),
+            "{:?}",
+            in_model(&palette, 7)
+        );
+        assert!(
+            near(in_model(&palette, 0), [0.0, 1.0, 0.0]),
+            "the near corner stays"
+        );
+        assert!(
+            near(in_model(&palette, 2), [0.875, 1.125, 0.0]),
+            "the seam blends"
+        );
+        // Half way: 45 degrees.
+        let half = sampler.pose(&rig, &plays, 0.5);
+        let palette = keyframes::palette(&b.mesh().space_inverse, &bound, |j| half[skin.joints[j]]);
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            near(in_model(&palette, 7), [1.0 + q, 1.0 + q, 0.0]),
+            "{:?}",
+            in_model(&palette, 7)
+        );
+        // Stopped: the rest pose again.
+        let rest = sampler.pose(&rig, &[], 9.0);
+        let palette = keyframes::palette(&b.mesh().space_inverse, &bound, |j| rest[skin.joints[j]]);
+        assert!(near(in_model(&palette, 7), [2.0, 1.0, 0.0]));
+    }
     #[test]
     fn channels_that_move_nothing_here_are_left_out() {
         // A node given as a matrix, a morph target, a node outside the scene and a node the

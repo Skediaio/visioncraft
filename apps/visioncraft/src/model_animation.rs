@@ -26,21 +26,16 @@ pub enum ModelFile {
 #[derive(Clone)]
 pub enum Held {
     Bytes(Arc<[u8]>),
-    /// A model file's animation as it was loaded ([`Library::kept`]), and the node of each of
-    /// its bones.
-    Loaded(Animation, Vec<(usize, String)>),
+    /// A model file's animation as it was loaded ([`Library::kept`]): its clips, its bones
+    /// and the node of each.
+    Loaded(Animation),
 }
 
-/// The file a host hands over, read: its animation and the node of each of its bones.
-type Read = (Animation, Vec<(usize, String)>);
-
-/// `file`'s animation and bones from what the host has of it.
-fn read(held: Held) -> Result<Read, String> {
+/// `file`'s animation (with its bones and the node of each) from what the host has of it.
+fn read(held: Held) -> Result<Animation, String> {
     match held {
-        Held::Loaded(animation, nodes) => Ok((animation, nodes)),
-        Held::Bytes(bytes) => {
-            crate::gltf_load::parse(&bytes).map(|glb| (glb.animation(), glb.nodes()))
-        }
+        Held::Loaded(animation) => Ok(animation),
+        Held::Bytes(bytes) => crate::gltf_load::parse(&bytes).map(|glb| glb.animation()),
     }
 }
 
@@ -82,10 +77,9 @@ pub fn animation_of(
     match model_file(project, assets, model)? {
         ModelFile::Object(file) => object(&file)
             .and_then(read)
-            .map(|(animation, _)| animation)
             .map_err(|e| format!("`{model}` ({file}): {e}")),
         ModelFile::Library(file) => {
-            let (first, nodes) = library(&file)
+            let first = library(&file)
                 .and_then(read)
                 .map_err(|e| format!("`{model}` ({file}): {e}"))?;
             let lods = &assets
@@ -93,7 +87,7 @@ pub fn animation_of(
                 .find(|a| a.id == model)
                 .expect("`model_file` found the asset")
                 .lods;
-            Ok(with_level_warnings(first, &nodes, lods, library))
+            Ok(with_level_warnings(first, lods, library))
         }
     }
 }
@@ -101,17 +95,12 @@ pub fn animation_of(
 /// The first level's animation, with [`level_warnings`] for every other level of the asset
 /// whose file `library` has (a browser only those it loaded): one that it cannot hand over is
 /// not compared.
-fn with_level_warnings(
-    mut first: Animation,
-    nodes: &[(usize, String)],
-    lods: &[Lod],
-    library: Reader,
-) -> Animation {
+fn with_level_warnings(mut first: Animation, lods: &[Lod], library: Reader) -> Animation {
     for (index, lod) in lods.iter().enumerate().skip(1) {
-        let Ok((level, level_nodes)) = library(&lod.file).and_then(read) else {
+        let Ok(level) = library(&lod.file).and_then(read) else {
             continue;
         };
-        let warnings = level_warnings(index, &lod.file, &level, &level_nodes, &first, nodes);
+        let warnings = level_warnings(index, &lod.file, &level, &level.nodes, &first, &first.nodes);
         first.warnings.extend(warnings);
     }
     first
@@ -569,6 +558,7 @@ mod tests {
             warnings: vec!["a malformed channel".into()],
             rig: None,
             rest_low_y: None,
+            ..Default::default()
         };
         let level = Animation {
             clips: vec![clip("open", 1.0), clip("bounce", 0.5), clip("bounce", 0.25)],
