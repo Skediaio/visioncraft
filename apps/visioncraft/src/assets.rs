@@ -2,8 +2,9 @@
 //! thumbnails) loaded asynchronously by path relative to a library base, kept in memory.
 //!
 //! Where the bytes come from: on the web `fetch` from `./assets/` beside the page (the `?assets=`
-//! query parameter or `window.VC_ASSETS` override it); natively a folder from `--assets <dir>`,
-//! else `./assets`, else `assets` beside the executable, read on background threads.
+//! query parameter or `window.VC_ASSETS` override it); natively a folder from `--assets <dir>` or
+//! `VISIONCRAFT_ASSETS`, else the first of `./assets`, `assets` beside the AppImage, beside the
+//! executable and in the per-user data folder that has a catalogue, read on background threads.
 //! Decoding happens off the frame: natively on those threads (the `image` crate); on the web the
 //! browser decodes JPEG and PNG (`createImageBitmap` and a canvas), HDR is decoded by `image` in an
 //! async task. Only the GPU upload runs on the frame, inside a time budget.
@@ -327,44 +328,139 @@ fn safe_path(path: &str) -> Result<(), String> {
 #[cfg(not(target_arch = "wasm32"))]
 mod io {
     use super::{Rgba, safe_path};
-    use std::path::PathBuf;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    pub type Base = Arc<PathBuf>;
+    /// The library folder as chosen ([`pick`]): the folder files are read from, and every
+    /// folder that was a candidate for it, in order, for the notice when the catalogue is
+    /// missing.
+    pub struct Choice {
+        pub dir: PathBuf,
+        pub looked_in: Vec<PathBuf>,
+    }
 
-    /// `--assets <dir>`, else `VISIONCRAFT_ASSETS`, else `./assets`, else `assets` beside the
-    /// executable.
-    pub fn base() -> Base {
-        let args: Vec<String> = std::env::args().collect();
-        let given = args
+    pub type Base = Arc<Choice>;
+
+    /// What the library folder is chosen from: the command line and the environment as the
+    /// program gets them (`Sources::read`), apart from reading them, so [`pick`] is tested
+    /// without either.
+    pub struct Sources {
+        /// The command line (`std::env::args`).
+        pub args: Vec<String>,
+        /// `VISIONCRAFT_ASSETS`.
+        pub assets_env: Option<OsString>,
+        /// `APPIMAGE`: the `.AppImage` file the program runs from, set by its runtime.
+        pub appimage: Option<OsString>,
+        /// `XDG_DATA_HOME` (Linux).
+        pub xdg_data_home: Option<OsString>,
+        /// `HOME`: the default data folder is `~/.local/share` under it (Linux).
+        pub home: Option<OsString>,
+        /// The executable (`std::env::current_exe`).
+        pub exe: Option<PathBuf>,
+    }
+
+    impl Sources {
+        /// The command line and the environment as the program gets them.
+        fn read() -> Self {
+            let var = |name| std::env::var_os(name);
+            // The XDG folders are a Linux convention; elsewhere no folder is a candidate.
+            let linux = cfg!(target_os = "linux");
+            Self {
+                args: std::env::args().collect(),
+                assets_env: var("VISIONCRAFT_ASSETS"),
+                appimage: var("APPIMAGE"),
+                xdg_data_home: if linux { var("XDG_DATA_HOME") } else { None },
+                home: if linux { var("HOME") } else { None },
+                exe: std::env::current_exe().ok(),
+            }
+        }
+
+        /// The folder given: `--assets <dir>`, else `VISIONCRAFT_ASSETS`.
+        fn given(&self) -> Option<PathBuf> {
+            self.args
+                .iter()
+                .position(|a| a == "--assets")
+                .and_then(|i| self.args.get(i + 1))
+                .map(PathBuf::from)
+                .or_else(|| env_path(&self.assets_env))
+        }
+
+        /// The per-user data folder: `XDG_DATA_HOME` when it names an absolute folder (the XDG
+        /// base directory specification ignores anything else), else `~/.local/share`.
+        fn data_dir(&self) -> Option<PathBuf> {
+            if let Some(d) = env_path(&self.xdg_data_home).filter(|d| d.is_absolute()) {
+                return Some(d);
+            }
+            env_path(&self.home).map(|h| h.join(".local/share"))
+        }
+    }
+
+    /// An environment value as a folder: unset or empty is none.
+    fn env_path(v: &Option<OsString>) -> Option<PathBuf> {
+        v.as_ref().filter(|v| !v.is_empty()).map(PathBuf::from)
+    }
+
+    /// `assets` in the folder of `file`.
+    fn beside(file: Option<&Path>) -> Option<PathBuf> {
+        Some(file?.parent()?.join("assets"))
+    }
+
+    /// The folders that may hold the library when none is given, in the order they are looked
+    /// at: `./assets`; beside the AppImage file (its runtime mounts the executable in a
+    /// read-only squashfs, so the library cannot be beside that); beside the executable; in
+    /// the per-user data folder.
+    pub fn searched(s: &Sources) -> Vec<PathBuf> {
+        let mut out = vec![PathBuf::from("assets")];
+        out.extend(beside(env_path(&s.appimage).as_deref()));
+        out.extend(beside(s.exe.as_deref()));
+        out.extend(s.data_dir().map(|d| d.join("visioncraft").join("assets")));
+        out
+    }
+
+    /// Decides the library folder. A folder given (`--assets <dir>`, else `VISIONCRAFT_ASSETS`)
+    /// is taken as it is, without a catalogue too, so the notice names it. Else the first of
+    /// [`searched`] that has a catalogue (`has_catalog`); with none, `./assets`, so the notice
+    /// names that.
+    pub fn pick(s: &Sources, has_catalog: impl Fn(&Path) -> bool) -> Choice {
+        if let Some(dir) = s.given() {
+            return Choice {
+                dir: dir.clone(),
+                looked_in: vec![dir],
+            };
+        }
+        let looked_in = searched(s);
+        let dir = looked_in
             .iter()
-            .position(|a| a == "--assets")
-            .and_then(|i| args.get(i + 1))
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("VISIONCRAFT_ASSETS")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            });
-        let beside = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|p| p.join("assets")));
-        let has_catalog = |p: &PathBuf| p.join("catalog.json").is_file();
-        Arc::new(
-            given
-                .or_else(|| Some(PathBuf::from("assets")).filter(has_catalog))
-                .or_else(|| beside.filter(has_catalog))
-                .unwrap_or_else(|| PathBuf::from("assets")),
-        )
+            .find(|p| has_catalog(p))
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("assets"));
+        Choice { dir, looked_in }
+    }
+
+    /// The library folder: `--assets <dir>`, else `VISIONCRAFT_ASSETS`, else the first of
+    /// `./assets`, beside the AppImage, beside the executable and in the per-user data folder
+    /// that has a catalogue, else `./assets`.
+    pub fn base() -> Base {
+        Arc::new(pick(&Sources::read(), |p| p.join("catalog.json").is_file()))
+    }
+
+    /// Every folder that was a candidate for the library, in order (for the notice when the
+    /// catalogue is missing).
+    pub fn looked_in(b: &Base) -> Vec<String> {
+        b.looked_in
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect()
     }
 
     pub fn describe(b: &Base) -> String {
-        b.display().to_string()
+        b.dir.display().to_string()
     }
 
     pub async fn read(base: &Base, path: &str) -> Result<Vec<u8>, String> {
         safe_path(path)?;
-        std::fs::read(base.join(path)).map_err(|e| format!("{path}: {e}"))
+        std::fs::read(base.dir.join(path)).map_err(|e| format!("{path}: {e}"))
     }
 
     pub async fn decode(bytes: Vec<u8>) -> Result<Rgba, String> {
@@ -429,6 +525,11 @@ export async function vc_decode(bytes) {
 
     pub fn describe(b: &Base) -> String {
         b.clone()
+    }
+
+    /// No candidates to list: the page's one folder is what the notice names.
+    pub fn looked_in(_b: &Base) -> Vec<String> {
+        Vec::new()
     }
 
     pub async fn read(base: &Base, path: &str) -> Result<Vec<u8>, String> {
@@ -915,6 +1016,20 @@ impl Default for AssetStore {
     }
 }
 
+/// The notice when the catalogue is missing: the folder and why; on one line the folders that
+/// were candidates when there were several (one is named by the first words already); the
+/// hints.
+fn missing_library_message(base: &str, why: &str, looked_in: &[String]) -> String {
+    let looked = if looked_in.len() > 1 {
+        format!(" Looked in: {}.", looked_in.join(", "))
+    } else {
+        String::new()
+    };
+    format!(
+        "No asset library found at {base} ({why}).{looked} Objects and library materials are unavailable; start with --assets <dir>, set VISIONCRAFT_ASSETS, or open the page with ?assets=<url>."
+    )
+}
+
 impl AssetStore {
     pub fn new() -> Self {
         Self {
@@ -982,7 +1097,7 @@ impl AssetStore {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn library_file(&self, file: &str) -> Option<Vec<u8>> {
         safe_path(file).ok()?;
-        std::fs::read(self.base.join(file)).ok()
+        std::fs::read(self.base.dir.join(file)).ok()
     }
 
     /// Drops a file asked for and not yet being fetched (a fetch under way finishes).
@@ -1135,9 +1250,10 @@ impl AssetStore {
         let catalog_failed = self.failed.iter().any(|k| k.path() == "catalog.json");
         if key.path() == "catalog.json" {
             if !self.quiet_missing {
-                self.messages.push(format!(
-                "No asset library found at {} ({why}). Objects and library materials are unavailable; start with --assets <dir>, set VISIONCRAFT_ASSETS, or open the page with ?assets=<url>.",
-                self.base_description()
+                self.messages.push(missing_library_message(
+                    &self.base_description(),
+                    why,
+                    &io::looked_in(&self.base),
                 ));
             }
         } else if matches!(key, Key::Thumb(_))
@@ -1511,5 +1627,147 @@ mod tests {
     #[test]
     fn texture_cost_counts_the_mip_chain() {
         assert_eq!(texture_cost(1024, 1024), 1024 * 1024 * 4 * 4 / 3);
+    }
+
+    // ---- where the library is looked for: `io::pick` decides from what the command line and
+    // the environment hold, without reading either, so the order is tested here ----
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::path::{Path, PathBuf};
+
+    /// Every source set: a launch from an AppImage (its runtime's mount holds the executable).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sources() -> io::Sources {
+        io::Sources {
+            args: vec!["visioncraft".into()],
+            assets_env: None,
+            appimage: Some("/opt/visioncraft-v0.2.0-x86_64.AppImage".into()),
+            xdg_data_home: Some("/home/garden/.local/data".into()),
+            home: Some("/home/garden".into()),
+            exe: Some("/tmp/.mount_vgAGBN/usr/bin/visioncraft".into()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn p(path: &str) -> PathBuf {
+        PathBuf::from(path)
+    }
+
+    /// The order when nothing is given: `./assets`, beside the AppImage file, beside the
+    /// executable, in the per-user data folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_library_is_looked_for_beside_the_appimage_and_in_the_data_folder() {
+        assert_eq!(
+            io::searched(&sources()),
+            [
+                p("assets"),
+                p("/opt/assets"),
+                p("/tmp/.mount_vgAGBN/usr/bin/assets"),
+                p("/home/garden/.local/data/visioncraft/assets"),
+            ]
+        );
+    }
+
+    /// Each candidate wins over the later ones; a candidate without a catalogue is skipped.
+    /// With no catalogue anywhere the first one stays (the fallback `assets`, so the message
+    /// names it), and the candidates are reported either way.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_first_candidate_with_a_catalogue_wins() {
+        let s = sources();
+        let c = io::searched(&s);
+        assert_eq!(c.len(), 4);
+        for i in 0..c.len() {
+            // the catalogue is in this candidate and in every later one
+            let got = io::pick(&s, |path: &Path| c[i..].iter().any(|q| q == path));
+            assert_eq!(got.dir, c[i], "candidate {i}");
+            assert_eq!(got.looked_in, c, "candidate {i}");
+        }
+        let none = io::pick(&s, |_| false);
+        assert_eq!(none.dir, p("assets"));
+        assert_eq!(none.looked_in, c);
+    }
+
+    /// `--assets <dir>`, else `VISIONCRAFT_ASSETS`, is taken as given: without a catalogue too
+    /// (so the message names it), over a candidate that has one; nothing else is looked at.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_given_folder_wins_even_without_a_catalogue() {
+        let mut s = sources();
+        s.args.extend(["--assets".into(), "/elsewhere/lib".into()]);
+        let got = io::pick(&s, |_| true);
+        assert_eq!(got.dir, p("/elsewhere/lib"));
+        assert_eq!(got.looked_in, [p("/elsewhere/lib")]);
+        // the environment is the other way to give it
+        s.args.truncate(1);
+        s.assets_env = Some("/from/env/lib".into());
+        let got = io::pick(&s, |_| true);
+        assert_eq!(got.dir, p("/from/env/lib"));
+        assert_eq!(got.looked_in, [p("/from/env/lib")]);
+        // `--assets` as the last word gives nothing
+        s.args.push("--assets".into());
+        assert_eq!(io::pick(&s, |_| true).dir, p("/from/env/lib"));
+    }
+
+    /// An unset or empty environment value is no candidate: without `APPIMAGE` (a plain
+    /// binary) nothing is looked for beside an AppImage; an empty or relative `XDG_DATA_HOME`
+    /// falls back to `~/.local/share` (as the XDG specification says), and without a home
+    /// folder there is no per-user candidate; an empty `VISIONCRAFT_ASSETS` gives nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unset_and_empty_environment_values_are_no_candidates() {
+        let mut s = sources();
+        let (appimage, data) = (
+            p("/opt/assets"),
+            p("/home/garden/.local/data/visioncraft/assets"),
+        );
+        let share = p("/home/garden/.local/share/visioncraft/assets");
+        s.appimage = None;
+        assert!(!io::searched(&s).contains(&appimage));
+        s.appimage = Some(String::new().into());
+        assert!(!io::searched(&s).contains(&appimage));
+        for empty_or_relative in [
+            None,
+            Some(String::new().into()),
+            Some("relative/data".into()),
+        ] {
+            s.xdg_data_home = empty_or_relative;
+            let c = io::searched(&s);
+            assert!(c.contains(&share), "{c:?}");
+            assert!(!c.contains(&data), "{c:?}");
+        }
+        s.home = None;
+        let c = io::searched(&s);
+        assert!(!c.contains(&share) && !c.contains(&data), "{c:?}");
+        s.assets_env = Some(String::new().into());
+        assert_eq!(io::pick(&s, |_| false).dir, p("assets"));
+    }
+
+    /// The notice of a missing library lists the candidates on one line when there were
+    /// several (one is named by its first words already), and keeps the hints.
+    #[test]
+    fn the_missing_library_notice_says_where_it_looked() {
+        let hints = " Objects and library materials are unavailable; start with --assets <dir>, set VISIONCRAFT_ASSETS, or open the page with ?assets=<url>.";
+        let several = [
+            "assets",
+            "/home/garden/Downloads/assets",
+            "/tmp/.mount_vgAGBN/usr/bin/assets",
+            "/home/garden/.local/share/visioncraft/assets",
+        ]
+        .map(String::from);
+        assert_eq!(
+            missing_library_message("assets", "catalog.json: gone", &several),
+            format!(
+                "No asset library found at assets (catalog.json: gone). Looked in: assets, /home/garden/Downloads/assets, /tmp/.mount_vgAGBN/usr/bin/assets, /home/garden/.local/share/visioncraft/assets.{hints}"
+            )
+        );
+        let one = ["/given/lib".to_string()];
+        for looked_in in [&one[..], &[]] {
+            assert_eq!(
+                missing_library_message("/given/lib", "catalog.json: gone", looked_in),
+                format!("No asset library found at /given/lib (catalog.json: gone).{hints}")
+            );
+        }
     }
 }
