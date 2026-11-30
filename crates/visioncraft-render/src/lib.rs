@@ -71,6 +71,11 @@
 //!
 //! Exposure is manual (`set_exposure`, EV100); nothing adapts on its own.
 //!
+//! Night is the host's to set (`docs/decisions.md`): `set_ambient_floor` scales the night
+//! sky's floor away, `set_moon` gives the moon as a disc with its phase, a light that casts
+//! the shadows while the sun is down, and the sky's source once it outshines the twilight, and
+//! `set_stars` turns and scales the star field. All opt-in; the defaults draw as before.
+//!
 //! Budget (bench: `examples/bench.rs`, 200k static triangles + 5000
 //! alpha-cut, textured, wind-animated 500-triangle shrubs at mixed levels of
 //! detail, 1920x1080, native offscreen, Intel UHD 620): see that example.
@@ -120,7 +125,7 @@ pub use hdri::{HdriCalibration, HdriImage, OVERCAST_LUX, calibrate_hdri, estimat
 pub use impostor::{ImpostorId, atlas_layout, impostor_views};
 pub use lights::{Light, LightKind};
 pub use sea::Sea;
-pub use sky::Sun;
+pub use sky::{MOON_DISC_RADIUS, Moon, Sun, TWILIGHT_LUX, moon_illuminance};
 pub use stats::{RenderStats, TARGET_MS, ULTRA_HEADROOM, WaterItem, WaterSurface, suggest_quality};
 pub use still::Still;
 pub use still::{FOCUS_RANGE, Focus, Lens, Photo, lens_point, lens_view, pixel_jitter};
@@ -371,7 +376,9 @@ impl Air {
 /// Solar illuminance at the top of the atmosphere (lux; Filament's
 /// documentation, "Physically based units"), in kcd/m2 per unit of the
 /// physical sky's LUTs.
-const SUN_TOP_KLX: f32 = 128.0;
+/// Solar illuminance at the top of the atmosphere (lux), as `sky::Sun` works from.
+const SUN_TOP_LUX: f32 = 128_000.0;
+const SUN_TOP_KLX: f32 = SUN_TOP_LUX / 1000.0;
 /// Instances are grouped into square ground cells of this size (metres) so
 /// shadow cascades and the camera can skip the ones they do not see, and
 /// levels of detail switch per cell.
@@ -392,7 +399,7 @@ const BLOCK_CELLS: i32 = 16;
 const TIME_WRAP: f64 = 4096.0;
 /// Byte offset of the SH in the globals (written by the GPU, see env.rs): 9 matrices and the
 /// vec4s before it.
-const SH_OFFSET: u64 = 9 * 64 + 67 * 16;
+const SH_OFFSET: u64 = 9 * 64 + 74 * 16;
 /// The roughness up to which a metal is a mirror (`Material::mirror`, scene.wgsl `light`).
 const MIRROR_ROUGHNESS: f32 = 0.1;
 
@@ -1951,6 +1958,87 @@ enum SkySource {
     },
 }
 
+/// The light of a frame, from the sun and the moon (`Renderer::set_sun`, `set_moon`).
+///
+/// The renderer has one directional light and one set of shadow cascades. They follow
+/// `light`: the brighter of the sun and the moon above the horizon. Below the horizon the
+/// sun's light is nothing, so the moon takes over as the sun sets, while its light is still
+/// too little to show against the twilight sky: the hand-over is invisible.
+///
+/// The sky's model (Preetham, the physical sky's LUT, the aerial perspective) follows
+/// `sky_dir`: the sun's own, or the moon's once the moon's light on the ground exceeds the
+/// twilight sky's (`sky::TWILIGHT_LUX` times `sky::twilight`: a full moon with the sun about
+/// nine degrees down). No second sky is drawn: at the change the twilight sky, by then as dim
+/// as the moonlit one, gives way to it in one frame, as the app's own moon always did.
+/// The sun's side of the moon's disc, as the scene sees it: the sun's direction projected on
+/// the disc's plane, towards the sun. In line with the moon (a full or a new moon, when the
+/// phase is not a point), the west for a waxing moon and the east for a waning one, as in
+/// northern skies.
+fn moon_side(sun: Vec3, m: &sky::Moon) -> Vec3 {
+    let mut side = sun - m.direction * sun.dot(m.direction);
+    if side.length_squared() < 1e-8 {
+        let east_west = if m.waxing { Vec3::NEG_X } else { Vec3::X };
+        side = east_west - m.direction * east_west.dot(m.direction);
+        if side.length_squared() < 1e-8 {
+            side = Vec3::Z - m.direction * m.direction.z;
+        }
+    }
+    side.normalize_or_zero()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lights {
+    light: Sun,
+    /// `light` is the sun itself.
+    is_sun: bool,
+    /// Towards whatever lights the sky.
+    sky_dir: Vec3,
+    /// The moon above the horizon, when set: drawn as a disc.
+    moon: Option<sky::Moon>,
+    /// The moon lights the sky (`sky_dir` is its direction).
+    moon_sky: Option<sky::Moon>,
+}
+
+impl Lights {
+    fn of(sun: &Sun, moon: Option<&sky::Moon>) -> Lights {
+        let moon = moon.copied().filter(|m| m.direction.y > 0.0);
+        let (light, is_sun) = match moon {
+            Some(m) if sun.direction.y <= 0.0 || sun.illuminance < m.illuminance_lux => {
+                (m.as_sun(), false)
+            }
+            _ => (*sun, true),
+        };
+        let twilight = sky::TWILIGHT_LUX * sky::twilight(sun.direction.y.asin().to_degrees());
+        let moon_sky = moon.filter(|m| m.illuminance_lux > twilight);
+        Lights {
+            light,
+            is_sun,
+            sky_dir: moon_sky.map_or(sun.direction, |m| m.direction),
+            moon,
+            moon_sky,
+        }
+    }
+
+    /// The physical sky's scale (kcd/m2 per unit of its model, which is per unit of solar
+    /// illuminance at the top of the atmosphere): the sun's 128 klx, or the moon's illuminance
+    /// outside the atmosphere.
+    fn physical_scale(&self, scale: f32) -> f32 {
+        match self.moon_sky {
+            None => SUN_TOP_KLX * scale,
+            Some(m) => m.illuminance_lux * SUN_TOP_KLX / m.sunlight().illuminance * scale,
+        }
+    }
+
+    /// The Preetham sky's scale: 1, or the moon's light as a share of the sun's at its
+    /// elevation.
+    fn preetham_scale(&self) -> f32 {
+        match self.moon_sky {
+            None => 1.0,
+            Some(m) => m.illuminance_lux / m.sunlight().illuminance,
+        }
+    }
+}
+
 /// A water surface of the frame as it was gathered: what draws it, and what the ranking
 /// (`water.rs`) sees of it.
 struct Seen {
@@ -2287,8 +2375,14 @@ pub struct Renderer {
     ev100: f32,
     /// The physical sky's light per unit of the sun's (`set_sky_scale`).
     sky_scale: f32,
+    /// The moon (`set_moon`), when set.
+    moon: Option<sky::Moon>,
     /// The night sky's floor as a share of `sky::NIGHT` (`set_ambient_floor`).
     ambient_floor: f32,
+    /// The star field's brightness and the turn given it (`set_stars`).
+    stars: (f32, glam::Quat),
+    /// The frame's light and the sky's source, from the sun and the moon.
+    lights: Lights,
     shadow_distance: f32,
     /// Multiplies every level-of-detail distance (with the quality's percentage).
     view_distance: f32,
@@ -2727,7 +2821,10 @@ impl Renderer {
             sky,
             ev100: 15.0,
             sky_scale: 1.0,
+            moon: None,
             ambient_floor: 1.0,
+            stars: (1.0, glam::Quat::IDENTITY),
+            lights: Lights::of(&sun, None),
             shadow_distance: 80.0,
             view_distance: 1.0,
             impostor_reach: 1.0,
@@ -2946,6 +3043,16 @@ impl Renderer {
     /// With volumetric clouds the broken part of the sky does not dim the sun everywhere: its
     /// clouds cast their own shadows, which drift over the ground (`cloud_shadows`).
     fn sun_share(&self) -> f32 {
+        self.share_along(self.sun.direction.y)
+    }
+
+    /// The frame's light's (`Lights`): the same shares along the moon when it is the light.
+    fn light_share(&self) -> f32 {
+        self.share_along(self.lights.light.direction.y)
+    }
+
+    /// The sun's share for a light `sun_y` above the horizon (the mist's part depends on it).
+    fn share_along(&self, sun_y: f32) -> f32 {
         let t = ((self.rain - 0.1) / 0.9).clamp(0.0, 1.0);
         let rain = 1.0 - 0.97 * t * t * (3.0 - 2.0 * t);
         let clouds = if self.cloud_shadows(self.proj) > 0.0 {
@@ -2963,7 +3070,7 @@ impl Renderer {
         if self.mist <= 0.0 {
             share
         } else {
-            share * atmosphere::mist_sun_share(self.mist, self.sun.direction.y)
+            share * atmosphere::mist_sun_share(self.mist, sun_y)
         }
     }
 
@@ -2976,33 +3083,47 @@ impl Renderer {
             return; // keeps the cached cascade, the ambient and the environment
         }
         self.sun = sun;
-        // Not `invalidate_shadows`: the cascades keep their maps and matrices (each is sampled
-        // with its own, a picture of an earlier sun) and `cascade_refresh` redraws them over the
-        // next frames; the snow cover looks straight down and does not depend on the sun.
-        self.cascade_stale = [true; shadow::MAX_CASCADES];
-        self.sun_moving = true;
-        self.sky = sky::Sky::new(self.sun.direction);
-        self.update_ambient(false);
+        self.relight();
     }
 
-    /// Camera exposure as EV at ISO 100. Manual only: the renderer never
-    /// adapts it. Sensible values for this sky model and lights:
-    /// sunny noon 15, overcast or sun low (10 deg) 13-14, sunset 11-12,
-    /// dusk (sun 2-4 deg below the horizon) 7-9, late dusk with garden
-    /// lights 4-6, night lit by garden lamps 1-3, moonlight alone -2..0.
-    /// The physical sky's brightness per unit of the light set with `set_sun`: 1 for the sun;
-    /// when the moon stands in for the sun (`set_sun` given the moonlight), the moon's light as a
-    /// fraction of the sun's, so the moonlit sky is the daylight sky scaled down, as it is.
-    pub fn set_sky_scale(&mut self, scale: f32) {
-        let scale = scale.max(0.0);
-        if scale != self.sky_scale {
-            self.sky_scale = scale;
+    /// The sun or the moon changed: the frame's light and the sky's source again (`Lights`).
+    /// A moved light makes every cascade stale and the shadows spread over the next frames as
+    /// a moved sun always did; a moved light or sky redoes the ambient light and the sky.
+    fn relight(&mut self) {
+        let lights = Lights::of(&self.sun, self.moon.as_ref());
+        let light_moved = lights.light != self.lights.light || lights.is_sun != self.lights.is_sun;
+        let sky_moved =
+            lights.sky_dir != self.lights.sky_dir || lights.moon_sky != self.lights.moon_sky;
+        self.lights = lights;
+        self.sky = sky::Sky::new(lights.sky_dir);
+        if light_moved {
+            // Not `invalidate_shadows`: the cascades keep their maps and matrices (each is
+            // sampled with its own, a picture of an earlier light) and `cascade_refresh` redraws
+            // them over the next frames; the snow cover looks straight down and does not depend
+            // on the light.
+            self.cascade_stale = [true; shadow::MAX_CASCADES];
+            self.sun_moving = true;
+        }
+        if light_moved || sky_moved {
             self.update_ambient(false);
         }
     }
 
-    pub fn set_exposure(&mut self, ev100: f32) {
-        self.ev100 = ev100;
+    /// The moon (`sky::Moon`), or `None` (the default: the picture as before). It is a disc in
+    /// the sky (0.52 degrees) with its phase, its lit side towards the sun (`set_sun` must
+    /// hold the real sun, below the horizon or not). It lights the scene as a directional
+    /// light of its own: the renderer's one light and shadow set follow the brighter of the sun
+    /// and the moon above the horizon, so the moon casts the shadows as soon as the sun is
+    /// down (its light against the sun's is nothing by day). The sky stays the sun's twilight
+    /// until the moon's light exceeds it (a full moon: the sun about nine degrees down), then
+    /// is the moonlit sky, the daylight sky scaled to the moon's illuminance, as
+    /// `set_sky_scale` does for a moon in the sun's place. Below the horizon the moon does
+    /// nothing. `sky::moon_illuminance` gives its illuminance from its lit fraction.
+    pub fn set_moon(&mut self, moon: Option<sky::Moon>) {
+        if moon != self.moon {
+            self.moon = moon;
+            self.relight();
+        }
     }
 
     /// How much of the night sky's floor (`sky::NIGHT`: 0.057 lux on open ground, a quarter of
@@ -3017,6 +3138,45 @@ impl Renderer {
             self.ambient_floor = floor;
             self.update_ambient(false);
         }
+    }
+
+    /// The star field (`sky.wgsl` `stars`): `brightness` scales it (1 as drawn, 0 none) and
+    /// `rotation` turns it: a world direction `d` then shows the star the field as drawn has
+    /// at `rotation * d`. A host turns it with the local sidereal time about the celestial
+    /// pole (towards the pole, raised by the latitude). The default (1, the identity) is
+    /// today's field, fixed to the world axes. The stars light nothing, as before: 0.0003 lux
+    /// in all, invisible at any exposure that shows a lamp or the moon, and a grey veil over
+    /// a moonless night at the exposures that would show it (below EV -5).
+    pub fn set_stars(&mut self, brightness: f32, rotation: glam::Quat) {
+        self.stars = (brightness.max(0.0), rotation);
+    }
+
+    /// Camera exposure as EV at ISO 100. Manual only: the renderer never
+    /// adapts it. Sensible values for this sky model and lights:
+    /// sunny noon 15, overcast or sun low (10 deg) 13-14, sunset 11-12,
+    /// dusk (sun 2-4 deg below the horizon) 7-9, late dusk with garden
+    /// lights 4-6, night lit by garden lamps 1-3, moonlight alone -2..0.
+    ///
+    /// For a real night (`set_ambient_floor` 0, `set_moon`), at 480x270:
+    /// a starlit night is black from EV 1 up, its stars show from EV 0
+    /// (from EV 2 at 1080p) and the ground under starlight is not modelled
+    /// (the stars light nothing); a quarter moon lights the ground from
+    /// EV -4 (7/255 of the display there), a full moon from EV -3 (54/255
+    /// there, 77/255 at EV -4); at EV -2 and up a lamp's pool reads and
+    /// the moonlit ground is black.
+    /// The physical sky's brightness per unit of the light set with `set_sun`: 1 for the sun;
+    /// when the moon stands in for the sun (`set_sun` given the moonlight), the moon's light as a
+    /// fraction of the sun's, so the moonlit sky is the daylight sky scaled down, as it is.
+    pub fn set_sky_scale(&mut self, scale: f32) {
+        let scale = scale.max(0.0);
+        if scale != self.sky_scale {
+            self.sky_scale = scale;
+            self.update_ambient(false);
+        }
+    }
+
+    pub fn set_exposure(&mut self, ev100: f32) {
+        self.ev100 = ev100;
     }
 
     /// How far plants and objects keep their detail and stay drawn, as a
@@ -3488,24 +3648,28 @@ impl Renderer {
     /// What of the air runs this frame for a camera with `proj` (`Air`).
     fn air(&self, proj: Mat4) -> Air {
         let ortho = shadow::is_orthographic(proj);
-        let sun_up = self.sun.direction.y > 0.0 && self.sun.illuminance > 0.0;
+        // The sun's shafts and glare: with the moon as the light the sun is down.
+        let sun_up = self.lights.is_sun && self.sun.direction.y > 0.0 && self.sun.illuminance > 0.0;
         let shafts = if self.shafts_on(ortho, sun_up) {
             self.shafts
         } else {
             0.0
         };
         // The sun near enough the picture to glare into it.
-        let glare = if self.sun_glare > 0.0 && !ortho && self.sun.direction.y > -0.02 {
-            let clip = (proj * self.view) * (self.eye + self.sun.direction * 1000.0).extend(1.0);
-            let ndc = clip.truncate().truncate() / clip.w.max(1e-6);
-            if clip.w > 0.0 && ndc.abs().max_element() < 2.0 {
-                self.sun_glare
+        let glare =
+            if self.lights.is_sun && self.sun_glare > 0.0 && !ortho && self.sun.direction.y > -0.02
+            {
+                let clip =
+                    (proj * self.view) * (self.eye + self.sun.direction * 1000.0).extend(1.0);
+                let ndc = clip.truncate().truncate() / clip.w.max(1e-6);
+                if clip.w > 0.0 && ndc.abs().max_element() < 2.0 {
+                    self.sun_glare
+                } else {
+                    0.0
+                }
             } else {
                 0.0
-            }
-        } else {
-            0.0
-        };
+            };
         let aerial = self.aerial_perspective
             && !ortho
             && matches!(self.sky_source, SkySource::Physical)
@@ -5556,7 +5720,7 @@ impl Renderer {
         // Reuse the camera-centred last cascade while it still covers us.
         let last = cascades.count - 1;
         let cached = cascades.margin > 0.0;
-        let sun_lit = self.sun.illuminance > 0.0;
+        let sun_lit = self.lights.light.illuminance > 0.0;
         let view_proj = self.proj * self.view;
         // The water planes of the frame, ranked (`rank_water`): those with a planar pass, in the
         // order of the reflection's layers.
@@ -5958,7 +6122,7 @@ impl Renderer {
                         proj: self.proj,
                         jumped: self.cloud_jump,
                         picture: self.cloud_picture,
-                        sun: self.sun.direction,
+                        sun: self.lights.light.direction,
                         flash: self.flash().is_some(),
                     },
                     ts,
@@ -7288,7 +7452,7 @@ impl Renderer {
     /// would use) and the order follows depth along the view direction.
     fn update_lods(&mut self) {
         let eye = self.eye;
-        let sun = self.sun.direction;
+        let sun = self.lights.light.direction;
         let scale = self.lod_scale();
         let ortho = shadow::is_orthographic(self.proj).then(|| {
             let forward = -self
@@ -7455,7 +7619,8 @@ impl Renderer {
             SkySource::Hdri {
                 mean, intensity, ..
             } => {
-                let sun = self.sun.color * self.sun.illuminance * self.sun.direction.y.max(0.0);
+                let light = &self.lights.light;
+                let sun = light.color * light.illuminance * light.direction.y.max(0.0);
                 albedo * (sun / std::f32::consts::PI + *mean * *intensity) / 1000.0
             }
             // The analytic skies: the albedo; the GPU lights it with the sun
@@ -7472,7 +7637,7 @@ impl Renderer {
         shadow::compute(
             self.view,
             self.proj,
-            (self.sun.direction + self.shadow_jitter).normalize(),
+            (self.lights.light.direction + self.shadow_jitter).normalize(),
             self.quality.cascades as usize,
             self.quality.shadow_resolution,
             self.shadow_distance,
@@ -7525,7 +7690,7 @@ impl Renderer {
         if self.reached.is_empty() {
             return;
         }
-        let light = (self.sun.direction + self.shadow_jitter).normalize();
+        let light = (self.lights.light.direction + self.shadow_jitter).normalize();
         // The lowest ground a shadow can fall on: the scene's bottom, the endless ground's, or
         // the sea's (its surface is shaded by the cascades too, sea.wgsl `sun_shadow`).
         let floor = self
@@ -7755,7 +7920,7 @@ impl Renderer {
     /// lights the scene (while it moves, a stale middle map keeps its alternate frames; unlit,
     /// nothing draws).
     fn draws_stale_middle(&self) -> bool {
-        !self.sun_moving && self.sun.illuminance > 0.0
+        !self.sun_moving && self.lights.light.illuminance > 0.0
     }
 
     /// The view `view` as one that shades from the frame's cascades: the camera's, or a planar
@@ -7801,7 +7966,7 @@ impl Renderer {
                 self.frame,
                 self.sun_moving,
                 stale,
-                self.sun.illuminance > 0.0,
+                self.lights.light.illuminance > 0.0,
             )
     }
 
@@ -7901,12 +8066,25 @@ impl Renderer {
         for m in &cascades.view_proj {
             b.floats(&m.to_cols_array());
         }
-        let sun_light = self.sun.color * self.sun.illuminance * exposure * self.sun_share();
-        let disc_solid_angle = std::f32::consts::PI * sky::SUN_DISC_RADIUS * sky::SUN_DISC_RADIUS;
-        let disc = (self.sun.illuminance / disc_solid_angle * exposure).min(64.0);
+        let lights = &self.lights;
+        let light = &lights.light;
+        let sun_light = light.color * light.illuminance * exposure * self.light_share();
+        // The disc drawn as the light's: the sun's only when the sun is the light (the moon has
+        // its own, below); its radius sets the penumbra of the shadows.
+        let light_radius = if lights.is_sun {
+            sky::SUN_DISC_RADIUS
+        } else {
+            sky::MOON_DISC_RADIUS
+        };
+        let disc = if lights.is_sun {
+            (light.illuminance / (std::f32::consts::PI * light_radius * light_radius) * exposure)
+                .min(64.0)
+        } else {
+            0.0
+        };
         b.floats(&[eye.x, eye.y, eye.z, self.atmosphere.clear_m]);
-        b.floats(&self.sun.direction.extend(disc).to_array());
-        b.floats(&sun_light.extend(sky::SUN_DISC_RADIUS.cos()).to_array());
+        b.floats(&light.direction.extend(disc).to_array());
+        b.floats(&sun_light.extend(light_radius.cos()).to_array());
         b.floats(&cascades.splits);
         b.floats(&cascades.texel);
         let res = q.shadow_resolution as f32;
@@ -7924,7 +8102,14 @@ impl Renderer {
         for p in &self.sky.perez {
             b.floats(&p.extend(0.0).to_array());
         }
-        b.floats(&self.sky.zenith.extend(self.sky.day).to_array());
+        // The Preetham sky of the moon, when it lights the sky: scaled to the moon's light.
+        b.floats(
+            &self
+                .sky
+                .zenith
+                .extend(self.sky.day * lights.preetham_scale())
+                .to_array(),
+        );
         b.floats(
             &(sky::NIGHT * self.ambient_floor / 1000.0)
                 .extend(1000.0 * exposure)
@@ -7973,7 +8158,7 @@ impl Renderer {
         b.floats(&[haze / 1000.0, 1.0 / a.haze_height_m, haze_base, a.sun_glow]);
         let (source, rotation, scale, mips) = match &self.sky_source {
             SkySource::Preetham => (0.0, 0.0, 1.0, 1.0),
-            SkySource::Physical => (1.0, 0.0, SUN_TOP_KLX * self.sky_scale, 1.0),
+            SkySource::Physical => (1.0, 0.0, lights.physical_scale(self.sky_scale), 1.0),
             SkySource::Hdri {
                 rotation,
                 intensity,
@@ -8062,9 +8247,9 @@ impl Renderer {
         b.floats(&[
             self.wetness.max(self.rain),
             self.rain,
-            self.sun_share(),
+            self.light_share(),
             if self.mist > 0.0 {
-                atmosphere::mist_sun_share(self.mist, self.sun.direction.y)
+                atmosphere::mist_sun_share(self.mist, light.direction.y)
             } else {
                 1.0
             },
@@ -8161,7 +8346,7 @@ impl Renderer {
         // Their shadows, and the gap over the site: where the sun's ray through the site's
         // origin crosses the clouds' lower part (common.wgsl `cloud_coverage`).
         let shade = self.cloud_shadows(proj);
-        let sun = self.sun.direction;
+        let sun = light.direction;
         let gap = if self.clouds.sun_gap && shade > 0.0 && sun.y > 0.02 {
             let mid = base + 0.15 * thickness;
             let centre = (Vec2::new(sun.x, sun.z) / sun.y * mid).clamp_length_max(30_000.0);
@@ -8192,7 +8377,7 @@ impl Renderer {
                 b.floats(&[
                     f.bolt.map_or(0.0, |seed| (seed >> 8) as f32),
                     if f.bolt.is_some() { f.strength } else { 0.0 },
-                    lightning::fill_kcd(&f, self.sun.illuminance * self.sun.direction.y.max(0.0)),
+                    lightning::fill_kcd(&f, light.illuminance * light.direction.y.max(0.0)),
                     ground_height,
                 ]);
             }
@@ -8201,6 +8386,42 @@ impl Renderer {
                 b.floats(&[0.0, 0.0, 0.0, ground_height]);
             }
         }
+        // The sky's source, the moon and the stars (set_moon, set_stars).
+        b.floats(&lights.sky_dir.extend(0.0).to_array());
+        let solid_angle = std::f32::consts::PI * sky::MOON_DISC_RADIUS * sky::MOON_DISC_RADIUS;
+        let moon = lights.moon;
+        let (cos_phase, sin_phase) = moon.map_or((0.0, 0.0), |m| m.phase());
+        let (moon_dir, moon_colour) = match moon {
+            Some(m) => {
+                let sun = m.as_sun();
+                // The disc's flux is the illuminance given, over the lit share of the disc (at
+                // least a fiftieth of it): its surface brightness is that over the lit part.
+                let lit_share = m.illuminated.clamp(0.02, 1.0);
+                let disc = (m.illuminance_lux / (lit_share * solid_angle) * exposure).min(64.0);
+                (
+                    m.direction.extend(sky::MOON_DISC_RADIUS).to_array(),
+                    sun.color.extend(disc).to_array(),
+                )
+            }
+            None => ([0.0; 4], [0.0; 4]),
+        };
+        b.floats(&moon_dir);
+        b.floats(&moon_colour);
+        b.floats(&[
+            cos_phase,
+            sin_phase,
+            moon.is_some_and(|m| m.waxing) as u32 as f32,
+            0.0,
+        ]);
+        b.floats(
+            &moon
+                .map_or(Vec3::ZERO, |m| moon_side(self.sun.direction, &m))
+                .extend(0.0)
+                .to_array(),
+        );
+        let (brightness, turn) = self.stars;
+        b.floats(&[brightness, 0.0, 0.0, 0.0]);
+        b.floats(&turn.to_array());
         debug_assert_eq!(b.0.len() as u64, SH_OFFSET);
         self.queue.write_buffer(buffer, 0, &b.0);
     }
@@ -8752,7 +8973,7 @@ fn snow_cover_matrix(eye: Vec3, lo: Vec3, hi: Vec3, resolution: u32) -> Mat4 {
 const SNOW_COVER_M: f32 = 160.0;
 
 fn globals_size() -> u64 {
-    // 9 matrices, 67 vec4s, the 9 SH vec4s last; see common.wgsl.
+    // 9 matrices, 74 vec4s, the 9 SH vec4s last; see common.wgsl.
     SH_OFFSET + 9 * 16
 }
 
@@ -10925,6 +11146,108 @@ pub async fn headless_device_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame's light is the brighter of the sun and the moon above the horizon, and the
+    /// sky is the moon's only once it outshines the sun's twilight.
+    #[test]
+    fn lights_follow_the_brighter_light_and_the_brighter_sky() {
+        let noon = Sun::from_angles(180.0, 60.0);
+        let full = sky::Moon {
+            direction: Sun::from_angles(150.0, 35.0).direction,
+            illuminated: 1.0,
+            waxing: false,
+            illuminance_lux: sky::moon_illuminance(1.0),
+        };
+        // By day the sun, with or without a moon above the horizon.
+        for moon in [None, Some(full)] {
+            let l = Lights::of(&noon, moon.as_ref());
+            assert!(
+                l.is_sun
+                    && l.light == noon
+                    && l.sky_dir == noon.direction
+                    && l.moon_sky.is_none()
+                    && l.moon == moon,
+                "{l:?}"
+            );
+        }
+        // The sun four degrees down: the moon is the light, the sky still the sun's twilight.
+        let dusk = Sun::from_angles(0.0, -4.0);
+        let l = Lights::of(&dusk, Some(&full));
+        assert!(
+            !l.is_sun
+                && l.light.direction == full.direction
+                && l.light.illuminance == full.illuminance_lux
+                && l.moon_sky.is_none()
+                && l.sky_dir == dusk.direction,
+            "{l:?}"
+        );
+        // The sun twelve degrees down: the moon lights the sky too, the daylight sky scaled
+        // to its illuminance outside the atmosphere (the physical model) or to its share of
+        // the sun's light at its elevation (Preetham).
+        let night = Sun::from_angles(0.0, -12.0);
+        let l = Lights::of(&night, Some(&full));
+        assert!(l.moon_sky.is_some() && l.sky_dir == full.direction, "{l:?}");
+        let top = full.illuminance_lux * SUN_TOP_KLX / full.sunlight().illuminance;
+        assert!((1e-4..1e-3).contains(&top), "{top}");
+        assert!((l.physical_scale(1.0) - top).abs() < 1e-9);
+        assert!(
+            (l.preetham_scale() - full.illuminance_lux / full.sunlight().illuminance).abs() < 1e-9
+        );
+        let sun = Lights::of(&night, None);
+        assert_eq!(
+            (sun.physical_scale(1.0), sun.preetham_scale()),
+            (SUN_TOP_KLX, 1.0)
+        );
+        // Without a moon, or with it below the horizon, the sun's light (unlit by night).
+        let down = sky::Moon {
+            direction: full.direction * Vec3::new(1.0, -1.0, 1.0),
+            ..full
+        };
+        for moon in [None, Some(down)] {
+            let l = Lights::of(&night, moon.as_ref());
+            assert!(
+                l.is_sun && l.light == night && l.moon.is_none() && l.moon_sky.is_none(),
+                "{l:?}"
+            );
+        }
+        // A sun dimmer than the moon above the horizon loses to it.
+        let dim = Sun {
+            illuminance: 0.1,
+            ..noon
+        };
+        let l = Lights::of(&dim, Some(&full));
+        assert!(!l.is_sun && l.light.direction == full.direction, "{l:?}");
+    }
+
+    /// The moon's lit side is where the sun is; in line with the moon, west for a waxing moon.
+    #[test]
+    fn the_moons_lit_side_is_the_suns() {
+        let full = sky::Moon {
+            direction: Sun::from_angles(150.0, 35.0).direction,
+            illuminated: 1.0,
+            waxing: false,
+            illuminance_lux: sky::moon_illuminance(1.0),
+        };
+        // The sun in the east, twenty degrees down: the lit side points east, across the disc.
+        let side = moon_side(Sun::from_angles(90.0, -20.0).direction, &full);
+        assert!(
+            side.x > 0.8 && side.dot(full.direction).abs() < 1e-5,
+            "{side:?}"
+        );
+        // In line with the moon: the waxing moon from the west, the waning from the east.
+        let zenith = sky::Moon {
+            direction: Vec3::Y,
+            waxing: true,
+            ..full
+        };
+        assert_eq!(moon_side(Vec3::NEG_Y, &zenith), Vec3::NEG_X);
+        assert_eq!(moon_side(Vec3::Y, &zenith), Vec3::NEG_X);
+        let waning = sky::Moon {
+            waxing: false,
+            ..zenith
+        };
+        assert!((moon_side(Vec3::Y, &waning) - Vec3::X).length() < 1e-6);
+    }
 
     /// The in-place room light sends the bytes the full upload puts in the room tile: per row of
     /// the 2*dims[0]-wide texture, the room tile first and the sky tile after.
