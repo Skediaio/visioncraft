@@ -4364,7 +4364,7 @@ impl Renderer {
 
     /// Instance `index`'s joint palette (instances numbered as [`Self::set_instance`] counts
     /// them): `palette[j] = G[j] * IBM[j]`, the posed model-space transform of joint `j` times its
-    /// inverse bind matrix, affine, as many matrices as the mesh's `MeshSkin::palette`. A vertex
+    /// inverse bind matrix, finite and affine, as many matrices as the mesh's `MeshSkin::palette`. A vertex
     /// goes to `sum_k w_k * P[j_k] * v`, its normal to `normalize(sum_k w_k * mat3(P[j_k]) * n)`
     /// (common.wgsl `skin`: no inverse transpose, as the joints are rigid and the instance's
     /// scale uniform), and through the instance matrix as every vertex does.
@@ -4399,6 +4399,15 @@ impl Renderer {
                     "instance {index} of an item with {}",
                     p.slots.len()
                 ));
+            }
+            // A NaN or an infinity would go to the GPU as it is: every vertex it touches
+            // vanishes or spreads over the scene, and the bounds made from it are nothing.
+            if palette
+                .iter()
+                .flat_map(Mat4::to_cols_array)
+                .any(|f| !f.is_finite())
+            {
+                return Err("palette matrices must be finite (no NaN, no infinity)".into());
             }
             if palette.iter().any(|m| {
                 m.x_axis.w != 0.0 || m.y_axis.w != 0.0 || m.z_axis.w != 0.0 || m.w_axis.w != 1.0
@@ -14983,7 +14992,11 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
     /// moves. (Before: only the last row was looked at, and a NaN elsewhere went to the GPU.)
     #[test]
     fn a_palette_with_a_non_finite_matrix_is_an_error() {
-        let (_device, _queue, mut r, item, _arm) = arm_scene(true);
+        let (device, queue, mut r, item, _arm) = arm_scene(true);
+        // A settled scene: no map is stale, and nothing a rejected call does may mark one.
+        for _ in 0..3 {
+            frame(&device, &queue, &mut r);
+        }
         let mut bad = swing(90.0);
         bad[1].x_axis.x = f32::NAN;
         let error = r.set_instance_palette(item, 0, &bad).unwrap_err();
