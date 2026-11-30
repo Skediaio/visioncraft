@@ -993,6 +993,7 @@ impl Library {
                 face_ids: None,
                 uvs: Some(&p.uvs),
                 wind: None,
+                skin: None,
             }) {
                 Ok(mesh) => {
                     model.meshes.push(mesh);
@@ -1016,6 +1017,7 @@ impl Library {
                         face_ids: None,
                         uvs: Some(&p.uvs),
                         wind: None,
+                        skin: None,
                     }) {
                         Ok(mesh) => {
                             model.meshes.push(mesh);

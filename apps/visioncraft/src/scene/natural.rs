@@ -72,6 +72,7 @@ fn upload(r: &mut Renderer, p: &[[f32; 3]], n: &[[f32; 3]], idx: &[u32]) -> Opti
         face_ids: None,
         uvs: None,
         wind: None,
+        skin: None,
     })
     .ok()
 }

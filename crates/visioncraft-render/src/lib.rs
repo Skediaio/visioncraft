@@ -50,6 +50,19 @@
 //!     depth-tested against the scene
 //! 12. overlay lines and points, alpha-blended onto the output (`Rgba8UnormSrgb`)
 //!
+//! Skinning (`add_skinned_item`): a mesh with `Mesh::skin` is posed by a joint palette per
+//! instance, `P[j] = G[j] * IBM[j]` (the joint's posed model-space transform times its inverse
+//! bind matrix), which the host computes and hands over as often as each frame
+//! (`set_instance_palette`); the renderer only applies it, in the vertex stage (common.wgsl
+//! `skin`), in every pass a mesh draw has. The palettes sit in one storage buffer bound in group
+//! 0; the base of an instance's palette (its first matrix's index) rides in the `m3.w` of its
+//! matrix, as bits. An item's bounds are the union of its joints' bind-space boxes moved by the
+//! palette, so culling and the shadow maps follow a pose: a palette change is a move
+//! (`stale_moved`), making stale once a frame the maps the old or new shadow can be sampled in.
+//! Skinned items never cast into the cached far cascade (`docs/decisions.md`): with the default
+//! camera and shadow distance they cast up to 24 m from the eye at HIGH and ULTRA (four
+//! cascades) and up to 21 m at MEDIUM and LOW (two).
+//!
 //! MSAA: only the pre-pass and forward pass are multisampled. AO, contact
 //! shadows, water depth and the overlay's depth test use sample 0 of each
 //! pixel (step 3).
@@ -321,6 +334,25 @@ const SHADERS: [(&str, &[&str]); 14] = [
     ("shafts", &[COMMON, include_str!("shafts.wgsl")]),
 ];
 
+/// A mesh's skin: linear-blend skinning data per vertex, applied in the vertex stage against
+/// the joint palette of the instance (`Renderer::add_skinned_item`, `set_instance_palette`).
+#[derive(Clone, Copy, Debug)]
+pub struct MeshSkin<'a> {
+    /// Joints in the palette the mesh is posed with, 1..=256: every index in `joints` is below
+    /// it, and every palette an instance is given has this many matrices.
+    pub palette: u16,
+    /// Per vertex: the four joints that move it (rows of the palette).
+    pub joints: &'a [[u16; 4]],
+    /// Per vertex: their weights, finite and 0 or more. Normalised to sum to 1 on upload (the
+    /// weights as given are kept by nothing); a vertex whose weights are all 0 is moved by joint
+    /// 0 alone.
+    pub weights: &'a [[f32; 4]],
+}
+
+/// The most joints a palette holds (`MeshSkin::palette`): four 16-bit joint indices a vertex,
+/// and what a character needs (GameCraft's humanoid has 74).
+pub const MAX_JOINTS: u16 = 256;
+
 /// Triangle mesh in plain slices. `normals` match `positions`; `face_ids`
 /// (optional, per vertex) name the CAD face each triangle belongs to.
 /// Tangents are not needed: normal maps build their frame from screen-space
@@ -338,6 +370,10 @@ pub struct Mesh<'a> {
     /// Per vertex: bend weight 0..1 (0 at the trunk base, 1 at the tips) and
     /// phase in cycles; drives the wind animation.
     pub wind: Option<&'a [[f32; 2]]>,
+    /// Skinning data (`MeshSkin`): the vertices of a mesh with it are posed on the GPU by the
+    /// palette of the instance (`Renderer::add_skinned_item`). A skinned mesh has no wind, and
+    /// in a plain item (`add_item`) it draws in its bind pose.
+    pub skin: Option<MeshSkin<'a>>,
 }
 
 /// How a material's maps are mapped onto the surface.
@@ -967,6 +1003,17 @@ struct GpuMesh {
     wind: bool,
     /// A terrain chunk: eight u8 layer weights per vertex, in its arena's weight buffer.
     weights: bool,
+    /// A skinned mesh: its joints and weights per vertex in its arena's skin buffer, and what
+    /// an instance's bounds are made from.
+    skin: Option<GpuSkin>,
+}
+
+/// A skinned mesh on the GPU (`Renderer::store_mesh`): its joint count, and per joint the box,
+/// in bind space, of the vertices with a weight on it (none for a joint nothing hangs on).
+#[derive(Clone)]
+struct GpuSkin {
+    joints: u32,
+    boxes: Vec<Option<Bounds>>,
 }
 
 /// One (mesh, material) of an item at one level of detail.
@@ -1017,6 +1064,38 @@ struct Item {
     grass: bool,
     /// Listed in `Renderer::moved` (an instance moved since the last frame).
     moved: bool,
+    /// A skinned item (`Renderer::add_skinned_item`): its instances' joint palettes. `None`: a
+    /// plain item, drawn as it is.
+    palette: Option<Palettes>,
+}
+
+/// A skinned item's joint palettes: one palette of `joints` matrices per instance, in the
+/// palette pool (`Renderer::palettes`) and as last written (`cpu`, what the bounds are made
+/// from). Identity until `set_instance_palette`.
+#[derive(Clone)]
+struct Palettes {
+    joints: u32,
+    /// The item's range of the pool: every instance's palette, `joints` matrices each, in
+    /// `cpu`'s order. Empty (`count` 0) while the pool has no room for them: the item is then
+    /// skinned still, and draws nothing (`Renderer::take_palette_error` says why).
+    block: batch::Span,
+    /// Per instance (as `Item::transforms`): which of the block's palettes is its own.
+    slots: Vec<u32>,
+    /// The block's matrices in the pool's order: `joints` per slot.
+    cpu: Vec<Mat4>,
+}
+
+impl Palettes {
+    /// The matrices in the pool of instance `i`.
+    fn base(&self, i: usize) -> u32 {
+        self.block.first + self.slots[i] * self.joints
+    }
+
+    /// Instance `i`'s palette, as last written.
+    fn of(&self, i: usize) -> &[Mat4] {
+        let at = self.slots[i] as usize * self.joints as usize;
+        &self.cpu[at..at + self.joints as usize]
+    }
 }
 
 /// Instances in one ground cell: culled as a unit, drawn as one range, one
@@ -1095,6 +1174,25 @@ enum Pipe {
     Impostor(usize),
     ReflectImpostor,
     ImpostorShadow,
+    /// The skinned twin of a mesh pipeline (`SkinPipe`): the same draw with its vertices
+    /// posed by the instance's palette (scene.wgsl `vs_*_skinned`, the skin stream in vertex
+    /// slot 3). Its own batch key, so skinned and plain draws never share one.
+    Skinned(SkinPipe),
+}
+
+/// The skinned pipelines a planned draw uses (`Pipe::Skinned`, `Renderer::pipe`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SkinPipe {
+    Shadow(usize),
+    Depth(usize),
+    Forward(usize),
+    Reflect(usize),
+}
+
+impl Pipe {
+    fn is_skinned(self) -> bool {
+        matches!(self, Pipe::Skinned(_))
+    }
 }
 
 /// What a planned draw binds as group 1.
@@ -1534,6 +1632,8 @@ struct SampledPipelines {
     transparent: [wgpu::RenderPipeline; 2],
     /// Glass: [transmission (multiplied), reflection (added)] by double-sided.
     glass: [[wgpu::RenderPipeline; 2]; 2],
+    /// The same four for skinned items (`Pipe::Skinned`).
+    skin: SkinPipelines,
     /// The endless ground near the sky volume and away from it (`ground_pipeline`).
     ground: [wgpu::RenderPipeline; 2],
     terrain: wgpu::RenderPipeline,
@@ -1548,11 +1648,26 @@ struct SampledPipelines {
     sea: sea::SeaPipelines,
 }
 
+/// The pipelines that depend on the MSAA sample count, for skinned items: the twins of the
+/// mesh pipelines by `Material::variant` and double-sidedness (`SampledPipelines`), with the
+/// skinned vertex stages.
+#[derive(Clone)]
+struct SkinPipelines {
+    depth: [wgpu::RenderPipeline; 4],
+    forward: [wgpu::RenderPipeline; 4],
+    transparent: [wgpu::RenderPipeline; 2],
+    glass: [[wgpu::RenderPipeline; 2]; 2],
+}
+
 struct Pipelines {
     /// Opaque, cutout, glass (stippled).
     shadow: [wgpu::RenderPipeline; 4],
+    /// The shadow pipelines of skinned items.
+    skin_shadow: [wgpu::RenderPipeline; 4],
     /// The mirrored scene, by `Material::variant`, then its ground and sky.
     reflect: [wgpu::RenderPipeline; 4],
+    /// The mirrored scene's skinned meshes.
+    skin_reflect: [wgpu::RenderPipeline; 4],
     reflect_ground: wgpu::RenderPipeline,
     reflect_terrain: wgpu::RenderPipeline,
     reflect_impostor: wgpu::RenderPipeline,
@@ -1933,6 +2048,19 @@ pub struct Renderer {
 
     /// Every item's instances (`batch.rs`), and the frame's batches gathered from them.
     pool: batch::InstancePool,
+    /// The joint palettes of the skinned items' instances (`Item::palette`), bound in group 0
+    /// (common.wgsl `palettes`) and read in the vertex stage.
+    palettes: batch::PalettePool,
+    /// Matrices the palette pool may hold: what one read-only storage binding takes (WebGPU's
+    /// default 128 MiB: 2,097,152 joints of 64 bytes).
+    palette_limit: u32,
+    /// A palette as bytes for the queue (`set_instance_palette`, `write_palettes`): kept, so
+    /// nothing is allocated per call.
+    palette_bytes: Vec<u8>,
+    /// Why the last `set_instances` or `replace_mesh` could not give a skinned item its
+    /// palettes (the pool's limit; the calls that can fail aloud return theirs). Taken by
+    /// `take_palette_error`.
+    palette_error: Option<String>,
     gather: batch::Gather,
     /// The frame's indirect draws (`write_indirect`): one buffer, rewritten every frame, a
     /// range per pass; grown when needed, never shrunk.
@@ -1968,9 +2096,10 @@ pub struct Renderer {
     /// are made stale (`stale_moved`).
     moved: Vec<u32>,
     /// What `update_moved` found of the moved items, until the frame's cascades are known:
-    /// each one's bounds before and after, and the first cascade it casts into. Taken by
-    /// `stale_moved`, which gives it back empty; kept, so nothing is allocated while parts move.
-    reached: Vec<(Option<Bounds>, Option<Bounds>, u8)>,
+    /// each one's bounds before and after, the first cascade it casts into, and whether it is
+    /// skinned (never in the cached far cascade). Taken by `stale_moved`, which gives it back
+    /// empty; kept, so nothing is allocated while parts move.
+    reached: Vec<(Option<Bounds>, Option<Bounds>, u8, bool)>,
     /// How often the shadow caches were thrown away (for tests that posing does not do it per
     /// instance).
     #[cfg(test)]
@@ -2214,6 +2343,10 @@ impl Renderer {
         let grid_buffer = storage("light grid", 16);
         let grid = lights::build_grid(&[]);
         queue.write_buffer(&grid_buffer, 0, &u32_bytes(&grid.data));
+        // The joint palettes: 4096 matrices to start (fifty-odd characters of GameCraft's 74
+        // joints), bound in group 0 before any bind group of it is made.
+        let palette_limit = palette_limit(device);
+        let palettes = batch::PalettePool::new(device, (4 * 1024).min(palette_limit));
         let globals_bind = globals_bind_group(
             device,
             &layouts.globals,
@@ -2224,6 +2357,7 @@ impl Renderer {
             &grid_buffer,
             &physical.sky_view,
             [&room_volume.1, &occupancy.1, &sky_occ.1],
+            &palettes.buffer,
         );
         let reflect_globals_bind = reflect_globals.each_ref().map(|buffer| {
             globals_bind_group(
@@ -2236,6 +2370,7 @@ impl Renderer {
                 &grid_buffer,
                 &physical.sky_view,
                 [&room_volume.1, &occupancy.1, &sky_occ.1],
+                &palettes.buffer,
             )
         });
         let sky_bind = sky_bind_group(
@@ -2376,6 +2511,10 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             upload_belt: wgpu::util::StagingBelt::new(device.clone(), UPLOAD_CHUNK),
             pool: batch::InstancePool::new(device, 4096),
+            palettes,
+            palette_limit,
+            palette_bytes: Vec::new(),
+            palette_error: None,
             gather: batch::Gather::new(device),
             indirect,
             indirect_capacity,
@@ -3262,6 +3401,7 @@ impl Renderer {
                 &self.grid_buffer,
                 sky_view,
                 [&self.room_volume.1, &self.occupancy.1, &self.sky_occ.1],
+                &self.palettes.buffer,
             );
         }
         self.sky_bind = sky_bind_group(
@@ -3314,18 +3454,26 @@ impl Renderer {
         );
         let gpu =
             if vertices <= old.vertices.count as usize && indices <= old.indices.count as usize {
-                let arena = &self.arenas[old.arena as usize];
+                let arena = &mut self.arenas[old.arena as usize];
                 arena.write_vertices(&self.queue, old.vertices.first, &packed.vertices);
                 arena.write_indices(&self.queue, old.indices.first, &packed.indices);
                 if let Some(w) = &weights {
                     arena.write_weights(&self.queue, old.vertices.first, w);
                 }
+                write_skin(
+                    &self.device,
+                    &self.queue,
+                    arena,
+                    old.vertices.first,
+                    &packed.skin,
+                );
                 GpuMesh {
                     place: old,
                     index_count: indices as u32,
                     bounds: packed.bounds,
                     wind: packed.wind,
                     weights: weights.is_some(),
+                    skin: gpu_skin(&packed.skin),
                 }
             } else {
                 let gpu = self.store_mesh(packed, weights)?;
@@ -3333,6 +3481,7 @@ impl Renderer {
                 gpu
             };
         self.meshes[id.0 as usize] = Some(gpu);
+        self.follow_mesh_skin(id);
         self.bounds_dirty = true;
         Ok(())
     }
@@ -3348,19 +3497,70 @@ impl Renderer {
             packed.indices.len() as u32 / 4,
         );
         let place = self.place(vertices, indices)?;
-        let arena = &self.arenas[place.arena as usize];
+        let arena = &mut self.arenas[place.arena as usize];
         arena.write_vertices(&self.queue, place.vertices.first, &packed.vertices);
         arena.write_indices(&self.queue, place.indices.first, &packed.indices);
         if let Some(w) = &weights {
             arena.write_weights(&self.queue, place.vertices.first, w);
         }
+        write_skin(
+            &self.device,
+            &self.queue,
+            arena,
+            place.vertices.first,
+            &packed.skin,
+        );
         Ok(GpuMesh {
             place,
             index_count: indices,
             bounds: packed.bounds,
             wind: packed.wind,
             weights: weights.is_some(),
+            skin: gpu_skin(&packed.skin),
         })
+    }
+
+    /// Mesh `id` was replaced (`replace_stored`): the items with palettes that draw it follow
+    /// its new skin. A mesh without skin makes them plain items (their palettes are freed, they
+    /// draw in the bind pose); one with another joint count gets new palettes of that size, at
+    /// identity; one with the same count keeps what was set.
+    fn follow_mesh_skin(&mut self, id: MeshId) {
+        let joints = self.meshes[id.0 as usize]
+            .as_ref()
+            .and_then(|m| m.skin.as_ref().map(|s| s.joints));
+        let mut upload = Vec::new();
+        for i in 0..self.items.len() {
+            let Some(mut item) = self.items[i].take() else {
+                continue;
+            };
+            let Some(p) = &mut item.palette else {
+                self.items[i] = Some(item);
+                continue;
+            };
+            if !item.parts.iter().any(|part| part.mesh == id) {
+                self.items[i] = Some(item);
+                continue;
+            }
+            match joints {
+                None => {
+                    self.free_palettes(&mut item);
+                    item.palette = None;
+                }
+                Some(j) if j != p.joints => {
+                    self.free_palettes(&mut item);
+                    match self.give_palettes(&mut item, j) {
+                        Ok(()) => upload.push(i as u32),
+                        Err(e) => self.palette_error = Some(e),
+                    }
+                }
+                Some(_) => {}
+            }
+            self.write_instances(ItemId(i as u32));
+            self.items[i] = Some(item);
+        }
+        for i in upload {
+            self.write_palettes(ItemId(i));
+        }
     }
 
     /// Where a mesh of `vertices` vertices and `indices` indices goes: a free range of an arena;
@@ -3615,6 +3815,12 @@ impl Renderer {
                 .get(material.0 as usize)
                 .and_then(Option::as_ref)
                 .ok_or("unknown or removed material")?;
+            if m.skin.is_some() {
+                return Err(format!(
+                    "mesh {} is skinned: a skinned mesh is drawn as itself at every distance, with no impostor",
+                    mesh.0
+                ));
+            }
             if let Some(b) = m.bounds {
                 union_bounds = Some(union_bounds.map_or(b, |u| union(u, b)));
             }
@@ -3706,6 +3912,10 @@ impl Renderer {
             return Err("unknown or removed item".into());
         };
         let last = it.lods.last().copied().unwrap_or(f32::INFINITY);
+        if it.palette.is_some() {
+            self.free_slots.push(slot);
+            return Err("a skinned item has one level: it is drawn as itself at every distance, with no impostor".into());
+        }
         if !last.is_finite() {
             self.free_slots.push(slot);
             return Err("the item's last mesh level has no finite distance".into());
@@ -4104,8 +4314,246 @@ impl Renderer {
 
     /// A draw item: one mesh, one material, any number of instance
     /// transforms (model-to-world). One instance buffer and one draw call.
+    /// A skinned mesh (`Mesh::skin`) in a plain item draws in its bind pose;
+    /// [`Self::add_skinned_item`] poses it.
     pub fn add_item(&mut self, mesh: MeshId, material: MaterialId, instances: &[Mat4]) -> ItemId {
         self.add_lod_item(&[(mesh, material, f32::INFINITY)], instances)
+    }
+
+    /// A draw item of a skinned mesh (`Mesh::skin`): one mesh, one material, any number of
+    /// instance transforms, and a joint palette of the mesh's `MeshSkin::palette` size per
+    /// instance, identity until [`Self::set_instance_palette`] poses it. The item has one level
+    /// of detail: a skinned mesh is drawn as itself at every distance, with no impostor, no
+    /// dissolve, and its shadow in every cascade but the cached far one (`docs/decisions.md`).
+    ///
+    /// A mesh without a skin, or a palette pool that has no room for the item (2,097,152 joints
+    /// on a device with WebGPU's defaults), is an error and no item is made.
+    pub fn add_skinned_item(
+        &mut self,
+        mesh: MeshId,
+        material: MaterialId,
+        instances: &[Mat4],
+    ) -> Result<ItemId, String> {
+        let joints = self
+            .meshes
+            .get(mesh.0 as usize)
+            .and_then(Option::as_ref)
+            .and_then(|m| m.skin.as_ref())
+            .map(|s| s.joints)
+            .ok_or_else(|| "not a skinned mesh: it has no `Mesh::skin`".to_string())?;
+        let id = self.add_item(mesh, material, instances);
+        let Some(mut item) = self.items.get_mut(id.0 as usize).and_then(Option::take) else {
+            return Err("unknown or removed item".into());
+        };
+        let given = self.give_palettes(&mut item, joints);
+        self.items[id.0 as usize] = Some(item);
+        if let Err(e) = given {
+            self.remove_item(id);
+            return Err(e);
+        }
+        // The palettes (identity) into the pool, and the instances again: each carries the base
+        // of its palette now (`write_instances`).
+        self.write_palettes(id);
+        self.write_instances(id);
+        Ok(id)
+    }
+
+    /// Instance `index`'s joint palette (instances numbered as [`Self::set_instance`] counts
+    /// them): `palette[j] = G[j] * IBM[j]`, the posed model-space transform of joint `j` times its
+    /// inverse bind matrix, affine, as many matrices as the mesh's `MeshSkin::palette`. A vertex
+    /// goes to `sum_k w_k * P[j_k] * v`, its normal to `normalize(sum_k w_k * mat3(P[j_k]) * n)`
+    /// (common.wgsl `skin`: no inverse transpose, as the joints are rigid and the instance's
+    /// scale uniform), and through the instance matrix as every vertex does.
+    ///
+    /// A change is a move ([`Self::set_instance`]): the item's bounds follow the palette, and the
+    /// shadow maps its old or new shadow can be sampled in are made stale, once a frame, however
+    /// many of its instances were posed. The same palette again changes nothing. One write into
+    /// the palette pool, nothing allocated.
+    pub fn set_instance_palette(
+        &mut self,
+        id: ItemId,
+        index: usize,
+        palette: &[Mat4],
+    ) -> Result<(), String> {
+        let Some(mut item) = self.items.get_mut(id.0 as usize).and_then(Option::take) else {
+            return Err("unknown or removed item".into());
+        };
+        let check = (|| {
+            let p = item
+                .palette
+                .as_ref()
+                .ok_or_else(|| "not a skinned item (add_skinned_item)".to_string())?;
+            if palette.len() != p.joints as usize {
+                return Err(format!(
+                    "{} matrices for a palette of {} joints",
+                    palette.len(),
+                    p.joints
+                ));
+            }
+            if index >= p.slots.len() {
+                return Err(format!(
+                    "instance {index} of an item with {}",
+                    p.slots.len()
+                ));
+            }
+            if palette.iter().any(|m| {
+                m.x_axis.w != 0.0 || m.y_axis.w != 0.0 || m.z_axis.w != 0.0 || m.w_axis.w != 1.0
+            }) {
+                return Err("palette matrices must be affine (last row 0, 0, 0, 1)".into());
+            }
+            Ok(())
+        })();
+        if let Err(e) = check {
+            self.items[id.0 as usize] = Some(item);
+            return Err(e);
+        }
+        let Some(p) = item.palette.as_mut() else {
+            unreachable!("checked")
+        };
+        let at = p.slots[index] as usize * p.joints as usize;
+        let unchanged = &p.cpu[at..at + palette.len()] == palette;
+        let room = p.block.count > 0;
+        let base = p.base(index);
+        // A change with somewhere to write it to is a move, listed once until the frame takes
+        // the list, however many of the item's instances were posed.
+        let list = !unchanged && room && !item.moved;
+        if list {
+            item.moved = true;
+        }
+        if !unchanged {
+            p.cpu[at..at + palette.len()].copy_from_slice(palette);
+        }
+        self.items[id.0 as usize] = Some(item);
+        if unchanged || !room {
+            return Ok(());
+        }
+        // The matrices as bytes in the renderer's scratch, then one write.
+        self.palette_bytes.clear();
+        self.palette_bytes.extend(
+            palette
+                .iter()
+                .flat_map(|m| m.to_cols_array())
+                .flat_map(f32::to_le_bytes),
+        );
+        self.queue.write_buffer(
+            &self.palettes.buffer,
+            u64::from(base) * batch::JOINT_BYTES,
+            &self.palette_bytes,
+        );
+        if list {
+            self.moved.push(id.0);
+        }
+        Ok(())
+    }
+
+    /// Why the last [`Self::set_instances`] or [`Self::replace_mesh`] could not give a skinned
+    /// item's instances their palettes (the palette pool's limit): the calls that can fail aloud
+    /// return theirs. The item draws nothing until it gets room (a pool that grows for another
+    /// item takes it in).
+    pub fn take_palette_error(&mut self) -> Option<String> {
+        self.palette_error.take()
+    }
+
+    /// `item`'s instances get a palette of `joints` identity matrices each: a range of the pool
+    /// (a larger pool when it is full, into which every item's palettes are written again). With
+    /// no room even then, the item keeps its palettes on the CPU, draws nothing until a pool that
+    /// grows takes it in, and this is the error.
+    fn give_palettes(&mut self, item: &mut Item, joints: u32) -> Result<(), String> {
+        let n = item.transforms.len() as u32;
+        let count = n * joints;
+        let block = self.palettes.ranges.alloc(count).or_else(|| {
+            self.grow_palettes(count).ok()?;
+            self.palettes.ranges.alloc(count)
+        });
+        let palettes = |block| Palettes {
+            joints,
+            block,
+            slots: (0..n).collect(),
+            cpu: vec![Mat4::IDENTITY; count as usize],
+        };
+        match block {
+            Some(first) => {
+                item.palette = Some(palettes(batch::Span::new(first, count)));
+                Ok(())
+            }
+            None => {
+                item.palette = Some(palettes(batch::Span::new(0, 0)));
+                Err(format!(
+                    "the joint palette pool is full: {count} matrices do not fit, a binding holds at most {} ({} MiB)",
+                    self.palette_limit,
+                    (u64::from(self.palette_limit) * batch::JOINT_BYTES) >> 20
+                ))
+            }
+        }
+    }
+
+    /// `item`'s palettes leave the pool (`remove_item`, a new count, a mesh without skin).
+    fn free_palettes(&mut self, item: &mut Item) {
+        if let Some(p) = &mut item.palette {
+            self.palettes.ranges.release(p.block.first, p.block.count);
+            p.block = batch::Span::new(0, 0);
+        }
+    }
+
+    /// A larger palette pool, with room for `needed` matrices more: every item's block is handed
+    /// out again (an item that found no room before gets one) and written anew from what it kept;
+    /// the bases its instances carry follow. The buffer changed: group 0 is bound again.
+    fn grow_palettes(&mut self, needed: u32) -> Result<(), String> {
+        let Some(capacity) = self.palettes.ranges.grown(needed, self.palette_limit) else {
+            return Err(format!(
+                "the joint palette pool is full: {needed} more matrices do not fit the {} a binding holds at most",
+                self.palette_limit
+            ));
+        };
+        self.palettes = batch::PalettePool::new(&self.device, capacity);
+        let mut written = Vec::new();
+        for i in 0..self.items.len() {
+            let Some(mut item) = self.items[i].take() else {
+                continue;
+            };
+            if let Some(p) = &mut item.palette {
+                let count = p.slots.len() as u32 * p.joints;
+                p.block =
+                    self.palettes
+                        .ranges
+                        .alloc(count)
+                        .map_or(batch::Span::new(0, 0), |first| {
+                            written.push(i as u32);
+                            batch::Span::new(first, count)
+                        });
+            }
+            self.items[i] = Some(item);
+        }
+        for i in written {
+            self.write_palettes(ItemId(i));
+            self.write_instances(ItemId(i));
+        }
+        self.rebind_globals();
+        Ok(())
+    }
+
+    /// Writes an item's palettes (as last set) into its block of the pool.
+    fn write_palettes(&mut self, id: ItemId) {
+        let Some(Some(item)) = self.items.get(id.0 as usize) else {
+            return;
+        };
+        let Some(p) = item.palette.as_ref().filter(|p| p.block.count > 0) else {
+            return;
+        };
+        self.palette_bytes.clear();
+        self.palette_bytes.extend(
+            p.cpu
+                .iter()
+                .flat_map(|m| m.to_cols_array())
+                .flat_map(f32::to_le_bytes),
+        );
+        let offset = u64::from(p.block.first) * batch::JOINT_BYTES;
+        // In chunks of a mebibyte: one queue write per chunk.
+        const CHUNK: usize = 1 << 20;
+        for (i, chunk) in self.palette_bytes.chunks(CHUNK).enumerate() {
+            self.queue
+                .write_buffer(&self.palettes.buffer, offset + (i * CHUNK) as u64, chunk);
+        }
     }
 
     /// An item of several (mesh, material, max distance) parts sharing one
@@ -4168,6 +4616,7 @@ impl Renderer {
             conifer: false,
             grass: false,
             moved: false,
+            palette: None,
         }));
         // The slots again when a later part's `alloc_slot` regrew the draw-slot buffer: its
         // rewrite covers the parts of the items there are, and this one was not among them yet,
@@ -4229,7 +4678,7 @@ impl Renderer {
 
     pub fn set_instances(&mut self, id: ItemId, instances: &[Mat4]) {
         let n = instances.len() as u32;
-        let Some(Some(item)) = self.items.get_mut(id.0 as usize) else {
+        let Some(mut item) = self.items.get_mut(id.0 as usize).and_then(Option::take) else {
             return;
         };
         // The last row but the wind's frequency (x's w) is spare: gathered instances carry their
@@ -4258,10 +4707,12 @@ impl Renderer {
         // gives: the same cell, the same stable sort). The cells keep this order, not one by
         // 128 m block: it is the order the pictures were made in, and it decides which of two
         // equally distant leaves shows and which dissolving clusters get a fade slot when
-        // more dissolve than there are slots.
-        let mut sorted: Vec<_> = instances.iter().map(|m| (cluster_cell(m), *m)).collect();
-        sorted.sort_by_key(|(p, _)| *p);
-        let places: Vec<_> = sorted.iter().map(|(p, _)| *p).collect();
+        // more dissolve than there are slots. A skinned item's instances keep their palettes
+        // through it: each one's slot is permuted as its matrix is.
+        let mut order: Vec<u32> = (0..n).collect();
+        order.sort_by_key(|&i| cluster_cell(&instances[i as usize]));
+        let cell = |i: u32| cluster_cell(&instances[i as usize]);
+        let places: Vec<_> = order.iter().map(|&i| cell(i)).collect();
         item.clusters = same_ranges(&places, |a, b| *a == *b)
             .into_iter()
             .map(|range| Cluster {
@@ -4296,7 +4747,57 @@ impl Renderer {
                 next
             }));
         }
-        item.transforms = sorted.into_iter().map(|(_, m)| m).collect();
+        let old = std::mem::take(&mut item.transforms);
+        item.transforms = order.iter().map(|&i| instances[i as usize]).collect();
+        // A skinned item: the same number of instances keep their palettes, each where its
+        // matrix goes (an instance is its matrix: one given again takes the palette of the one
+        // that stood there, one that is new takes a palette left over); another number gets
+        // new ones (identity), in a range of the pool that fits them (or none:
+        // `take_palette_error`).
+        let mut upload_palettes = false;
+        if let Some(joints) = item.palette.as_ref().map(|p| p.joints) {
+            if n as usize == item.palette.as_ref().map_or(0, |p| p.slots.len()) {
+                let p = item.palette.as_mut().expect("skinned");
+                let mut kept = vec![false; old.len()];
+                let mut moved = Vec::with_capacity(n as usize);
+                for &i in &order {
+                    let m = instances[i as usize];
+                    moved.push(old.iter().enumerate().find_map(|(k, o)| {
+                        (!kept[k] && *o == m).then(|| {
+                            kept[k] = true;
+                            p.slots[k]
+                        })
+                    }));
+                }
+                let mut left = p
+                    .slots
+                    .iter()
+                    .zip(&kept)
+                    .filter(|(_, k)| !**k)
+                    .map(|(s, _)| *s)
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                p.slots = moved
+                    .into_iter()
+                    .map(|s| {
+                        s.unwrap_or_else(|| left.next().expect("as many palettes as instances"))
+                    })
+                    .collect();
+            } else {
+                self.free_palettes(&mut item);
+                upload_palettes = match self.give_palettes(&mut item, joints) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        self.palette_error = Some(e);
+                        false
+                    }
+                };
+            }
+        }
+        self.items[id.0 as usize] = Some(item);
+        if upload_palettes {
+            self.write_palettes(id);
+        }
         if repack {
             self.repack_pool();
         } else {
@@ -4351,6 +4852,9 @@ impl Renderer {
         for (i, f) in m.to_cols_array().iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
         }
+        if let Some(w) = palette_base(&item, index) {
+            bytes[60..64].copy_from_slice(&w.to_le_bytes());
+        }
         self.queue.write_buffer(
             &self.pool.buffer,
             u64::from(item.base + index as u32) * batch::INSTANCE_BYTES,
@@ -4381,8 +4885,14 @@ impl Renderer {
             // cluster's old bounds, and a block that kept them would step over clusters that
             // should draw (`update_lods`).
             let before = item.bounds;
-            item_bounds(&mut item, mesh_bounds);
-            self.reached.push((before, item.bounds, item.shadow_from));
+            let skin = self.item_skin(&item);
+            item_bounds(&mut item, mesh_bounds, skin);
+            self.reached.push((
+                before,
+                item.bounds,
+                item.shadow_from,
+                item.palette.is_some(),
+            ));
             item.moved = false;
             self.items[i as usize] = Some(item);
         }
@@ -4427,20 +4937,27 @@ impl Renderer {
     /// Uploads an item's instance matrices. The spare w of each matrix's first column carries
     /// the plant's own sway frequency (Hz; `wind::plant_hz` of its height in the world), which
     /// the vertex shaders read in every pass: no extra attribute, no per-draw uniform (the depth
-    /// and shadow passes bind none).
+    /// and shadow passes bind none). The spare w of the last column carries, as its bits, the
+    /// base of the instance's joint palette in the pool (`palette_base`; 1.0 for a plain item).
     fn write_instances(&mut self, id: ItemId) {
         let Some(Some(item)) = self.items.get(id.0 as usize) else {
             return;
         };
         let height = self.wind_height(item);
         let mut b = Bytes::default();
-        for m in &item.transforms {
+        for (i, m) in item.transforms.iter().enumerate() {
             let mut m = *m;
             if let Some(h) = height {
                 let hz = wind::plant_hz(h * m.x_axis.truncate().length(), item.conifer);
                 m.x_axis.w = if item.grass { -hz } else { hz };
             }
-            b.floats(&m.to_cols_array());
+            let cols = m.to_cols_array();
+            b.floats(&cols[..15]);
+            b.0.extend_from_slice(
+                &palette_base(item, i)
+                    .unwrap_or_else(|| cols[15].to_bits())
+                    .to_le_bytes(),
+            );
         }
         if !b.0.is_empty() {
             self.queue.write_buffer(
@@ -4494,7 +5011,9 @@ impl Renderer {
     pub fn remove_item(&mut self, id: ItemId) {
         if let Some(slot) = self.items.get_mut(id.0 as usize) {
             if let Some(item) = slot.take() {
+                let mut item = item;
                 self.pool.ranges.release(item.base, item.cap);
+                self.free_palettes(&mut item);
                 self.free_slots.extend(item.parts.iter().map(|p| p.slot));
                 self.free_slots.extend(item.impostor.map(|(_, slot)| slot));
                 self.visibility.dirty = true;
@@ -5711,6 +6230,16 @@ impl Renderer {
             if matches!(kind, Pass::Shadow { cascade, .. } if cascade < item.shadow_from as usize) {
                 continue;
             }
+            // A skinned item is never in the cached far cascade (`docs/decisions.md`: its palette
+            // moves every frame, and that map is kept), and draws nothing while the palette pool
+            // has no room for it.
+            let skinned = item.palette.is_some();
+            if skinned
+                && (matches!(kind, Pass::Shadow { far: true, .. })
+                    || item.palette.as_ref().is_none_or(|p| p.block.count == 0))
+            {
+                continue;
+            }
             let seen = &seen[offsets[i] as usize..offsets[i + 1] as usize];
             if !seen.iter().any(|&s| s) {
                 continue;
@@ -5762,7 +6291,7 @@ impl Renderer {
                 // their nearer level in every pass. Asked of the mesh, not of `weights` (none outside the
                 // shaded passes): a depth pre-pass that dithered both levels left the forward pass's level
                 // behind the coarser one, unshaded (black patches on the ground after a jump).
-                let can_fade = fades && category <= 1 && !mesh.weights;
+                let can_fade = fades && category <= 1 && !mesh.weights && !skinned;
                 let ds = m.double_sided as usize;
                 let pipe = match kind {
                     Pass::Shadow { .. } => Pipe::Shadow(category),
@@ -5771,6 +6300,18 @@ impl Renderer {
                     Pass::Reflection { .. } if weights => Pipe::ReflectTerrain,
                     Pass::Forward | Pass::Mirrors => Pipe::Forward(m.variant()),
                     Pass::Reflection { .. } => Pipe::Reflect(m.variant()),
+                };
+                // A skinned item's one mesh poses with the instance's palette: the skinned twin
+                // of the pipeline (vertex slot 3, `vs_*_skinned`).
+                let pipe = if skinned {
+                    Pipe::Skinned(match kind {
+                        Pass::Shadow { .. } => SkinPipe::Shadow(category),
+                        Pass::Depth => SkinPipe::Depth(m.variant()),
+                        Pass::Forward | Pass::Mirrors => SkinPipe::Forward(m.variant()),
+                        Pass::Reflection { .. } => SkinPipe::Reflect(m.variant()),
+                    })
+                } else {
+                    pipe
                 };
                 let g1 = if weights {
                     Some(Group1::Terrain)
@@ -5971,6 +6512,12 @@ impl Renderer {
             Pipe::Impostor(i) => &self.sampled.impostor[i],
             Pipe::ReflectImpostor => &self.pipelines.reflect_impostor,
             Pipe::ImpostorShadow => &self.pipelines.impostor_shadow,
+            Pipe::Skinned(p) => match p {
+                SkinPipe::Shadow(c) => &self.pipelines.skin_shadow[c],
+                SkinPipe::Depth(v) => &self.sampled.skin.depth[v],
+                SkinPipe::Forward(v) => &self.sampled.skin.forward[v],
+                SkinPipe::Reflect(v) => &self.pipelines.skin_reflect[v],
+            },
         }
     }
 
@@ -6037,6 +6584,7 @@ impl Renderer {
         let mut g2 = None;
         let mut mesh = None;
         let mut arena = None;
+        let mut skin = false;
         let mut src = None;
         // Binds what `d` needs and is not bound; false when something it needs is gone.
         let mut bind = |pass: &mut wgpu::RenderPass, d: &Draw| -> bool {
@@ -6079,7 +6627,9 @@ impl Renderer {
                 g2 = Some(g);
             }
             // The mesh's vertex, index and (terrain) weight buffers are the arena's: bound
-            // once per pass, and again only when another arena's mesh follows.
+            // once per pass, and again only when another arena's mesh follows; a skinned draw
+            // takes the arena's skin stream in slot 3 as well (the plain pipelines have no slot
+            // 3, so what is bound there is never read).
             if let Some(m) = d.mesh
                 && mesh != Some(m)
             {
@@ -6091,6 +6641,14 @@ impl Renderer {
                     pass.set_index_buffer(a.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.set_vertex_buffer(2, a.weights.slice(..));
                     arena = Some(m.arena);
+                    skin = false;
+                }
+                if d.pipe.is_skinned() && !skin {
+                    let Some(stream) = &a.skin else {
+                        return false;
+                    };
+                    pass.set_vertex_buffer(3, stream.slice(..));
+                    skin = true;
                 }
                 mesh = Some(m);
             }
@@ -6141,7 +6699,9 @@ impl Renderer {
         for (i, item) in self.items.iter().enumerate() {
             let Some(item) = item else { continue };
             let Some(bounds) = item.bounds else { continue };
-            if outside(cull, bounds, true) {
+            if outside(cull, bounds, true)
+                || item.palette.as_ref().is_some_and(|p| p.block.count == 0)
+            {
                 continue;
             }
             for (p, part) in item.parts.iter().enumerate() {
@@ -6180,9 +6740,19 @@ impl Renderer {
                 continue;
             };
             let sided = material.cpu.double_sided as usize;
-            let glass = [&self.sampled.glass[0][sided], &self.sampled.glass[1][sided]];
+            let skinned = item.palette.is_some();
+            let glass = if skinned {
+                [
+                    &self.sampled.skin.glass[0][sided],
+                    &self.sampled.skin.glass[1][sided],
+                ]
+            } else {
+                [&self.sampled.glass[0][sided], &self.sampled.glass[1][sided]]
+            };
             let pipelines: &[&wgpu::RenderPipeline] = if material.cpu.surface == Surface::Glass {
                 &glass
+            } else if skinned {
+                &[&self.sampled.skin.transparent[sided]]
             } else {
                 &[&self.sampled.transparent[sided]]
             };
@@ -6196,6 +6766,12 @@ impl Renderer {
             pass.set_vertex_buffer(0, arena.vertices.slice(..));
             pass.set_vertex_buffer(1, self.pool.buffer.slice(..));
             pass.set_index_buffer(arena.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if skinned {
+                let Some(skin) = &arena.skin else {
+                    continue;
+                };
+                pass.set_vertex_buffer(3, skin.slice(..));
+            }
             for p in pipelines {
                 pass.set_pipeline(p);
                 self.counters
@@ -6216,7 +6792,8 @@ impl Renderer {
                 continue;
             };
             let mesh_bounds = self.item_mesh_bounds(&item);
-            item_bounds(&mut item, mesh_bounds);
+            let skin = self.item_skin(&item);
+            item_bounds(&mut item, mesh_bounds, skin);
             self.items[i] = Some(item);
         }
         self.scene_bounds_of_all();
@@ -6247,6 +6824,17 @@ impl Renderer {
             }
             (b, _) => b,
         }
+    }
+
+    /// The joints' boxes of a skinned item's mesh (`GpuSkin`); `None` for a plain item. (A
+    /// skinned item has one part, whose mesh has the skin: `follow_mesh_skin` keeps that.)
+    fn item_skin(&self, item: &Item) -> Option<&GpuSkin> {
+        item.palette.as_ref()?;
+        let mesh = item.parts.first()?;
+        self.meshes
+            .get(mesh.mesh.0 as usize)
+            .and_then(Option::as_ref)
+            .and_then(|m| m.skin.as_ref())
     }
 
     /// The scene's bounds over every item's, and the terrain's edge over the terrain items'.
@@ -6492,6 +7080,11 @@ impl Renderer {
     ///   the camera turns;
     /// * the snow cover map (`snow_drawn`) when the item lies over its square, before or after.
     ///
+    /// A skinned item (a posed character) is never in the cached far cascade (`plan_items`;
+    /// `docs/decisions.md`), so it marks neither that map nor `far_dirty`: its palette may
+    /// change every frame, and a shadow a few texels wide a hundred metres off is not worth
+    /// the far map's.
+    ///
     /// A map nothing of the frame can show a difference in keeps its cache: a model whose clip
     /// plays near the eye leaves the cached far cascade alone, where every map used to be thrown
     /// away each frame. The scene changing for another reason drops them all beforehand
@@ -6510,7 +7103,7 @@ impl Renderer {
         let cached = cascades.margin > 0.0;
         let view = self.shade_view(self.view, cascades);
         let mut reached = std::mem::take(&mut self.reached);
-        for &(before, after, from) in &reached {
+        for &(before, after, from, skinned) in &reached {
             let Some(was) = before.zip(after).map(|(a, b)| union(a, b)) else {
                 continue;
             };
@@ -6521,6 +7114,10 @@ impl Renderer {
                 };
                 let in_map = |b: Option<Bounds>| b.is_some_and(|b| !outside(m, b, false));
                 if !(in_map(before) || in_map(after)) {
+                    continue;
+                }
+                if cached && c == last && skinned {
+                    // Not drawn into the cached far cascade: nothing of it to refresh there.
                     continue;
                 }
                 if cached && c == last {
@@ -7000,6 +7597,39 @@ struct PackedMesh {
     bounds: Option<Bounds>,
     /// Any vertex with a bend weight: bounds get padded for the sway.
     wind: bool,
+    /// A skinned mesh's vertex stream and its joints' boxes.
+    skin: Option<SkinData>,
+}
+
+/// A packed mesh's skin as the GPU mesh keeps it (the stream goes to the arena).
+fn gpu_skin(skin: &Option<SkinData>) -> Option<GpuSkin> {
+    skin.as_ref().map(|s| GpuSkin {
+        joints: s.joints,
+        boxes: s.boxes.clone(),
+    })
+}
+
+/// A packed mesh's skin data into its arena's skin buffer (made when it has none).
+fn write_skin(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    arena: &mut batch::MeshArena,
+    first: u32,
+    skin: &Option<SkinData>,
+) {
+    if let Some(s) = skin {
+        arena.ensure_skin(device);
+        arena.write_skin(queue, first, &s.stream);
+    }
+}
+
+/// A skinned mesh as the arena holds it (`pack_skin`): what `GpuSkin` is made of.
+struct SkinData {
+    /// [`batch::SKIN_BYTES`] a vertex: four u16 joints, then four u16 unorm weights.
+    stream: Vec<u8>,
+    joints: u32,
+    /// Per joint: the box, in bind space, of the vertices with a weight on it.
+    boxes: Vec<Option<Bounds>>,
 }
 
 /// A mesh's data, packed as the vertex and index arenas hold it; Err (nothing is made) when its
@@ -7013,6 +7643,8 @@ fn pack_mesh(mesh: &Mesh) -> Result<PackedMesh, String> {
         ("face ids", mesh.face_ids.map(<[u32]>::len)),
         ("uvs", mesh.uvs.map(<[[f32; 2]]>::len)),
         ("wind weights", mesh.wind.map(<[[f32; 2]]>::len)),
+        ("skin joints", mesh.skin.map(|skin| skin.joints.len())),
+        ("skin weights", mesh.skin.map(|skin| skin.weights.len())),
     ] {
         if let Some(len) = len
             && len != n
@@ -7020,6 +7652,13 @@ fn pack_mesh(mesh: &Mesh) -> Result<PackedMesh, String> {
             return Err(format!("{len} {name} for {n} positions"));
         }
     }
+    if mesh.skin.is_some() && mesh.wind.is_some() {
+        return Err("a skinned mesh has no wind: its joints pose it".into());
+    }
+    let skin = match mesh.skin {
+        Some(skin) => Some(pack_skin(mesh.positions, skin)?),
+        None => None,
+    };
     if !mesh.indices.len().is_multiple_of(3) {
         return Err(format!(
             "{} indices is not a whole number of triangles",
@@ -7055,7 +7694,77 @@ fn pack_mesh(mesh: &Mesh) -> Result<PackedMesh, String> {
         indices: ix,
         bounds,
         wind,
+        skin,
     })
+}
+
+/// A mesh's skin as the arena holds it, with its joints' boxes. The weights are normalised to
+/// sum to 1 exactly in unorm16: each is rounded, and the largest takes the rounding remainder
+/// (at most 2 steps, less than it has: a largest weight is at least a quarter of 65535). A
+/// vertex whose weights are all 0 is moved by joint 0 alone. A joint nothing hangs on (no
+/// vertex with a weight on it) has no box.
+fn pack_skin(positions: &[[f32; 3]], skin: MeshSkin) -> Result<SkinData, String> {
+    if skin.palette == 0 || skin.palette > MAX_JOINTS {
+        return Err(format!(
+            "a palette of {} joints: a skin's palette holds 1 to {MAX_JOINTS}",
+            skin.palette
+        ));
+    }
+    let mut stream = Vec::with_capacity(positions.len() * batch::SKIN_BYTES as usize);
+    let mut boxes = vec![None; skin.palette as usize];
+    for (i, (joints, weights)) in skin.joints.iter().zip(skin.weights).enumerate() {
+        if let Some(j) = joints.iter().find(|j| **j >= skin.palette) {
+            return Err(format!(
+                "vertex {i} hangs on joint {j}: the palette has {} joints",
+                skin.palette
+            ));
+        }
+        if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return Err(format!(
+                "vertex {i} has a skin weight that is negative or not finite"
+            ));
+        }
+        let (joints, q) = if weights.iter().all(|w| *w == 0.0) {
+            ([0; 4], [u16::MAX, 0, 0, 0])
+        } else {
+            (*joints, unorm_weights(weights))
+        };
+        for j in joints {
+            stream.extend_from_slice(&j.to_le_bytes());
+        }
+        for w in q {
+            stream.extend_from_slice(&w.to_le_bytes());
+        }
+        let p = Vec3::from(positions[i]);
+        for k in 0..4 {
+            // By the weights as drawn: a weight that rounds to 0 moves nothing.
+            if q[k] > 0 {
+                let b = &mut boxes[joints[k] as usize];
+                *b = Some(match b {
+                    Some(boxed) => union(*boxed, (p, p)),
+                    None => (p, p),
+                });
+            }
+        }
+    }
+    Ok(SkinData {
+        stream,
+        joints: u32::from(skin.palette),
+        boxes,
+    })
+}
+
+/// Weights that sum to 1 (all above 0, at least one) as unorm16: each rounded to 1 / 65535,
+/// the largest (by the given weight) taking the remainder, so the four sum to 65535.
+fn unorm_weights(w: &[f32; 4]) -> [u16; 4] {
+    let sum: f32 = w.iter().sum();
+    let mut q = w.map(|x| (x / sum * 65535.0).round() as u16);
+    let largest = (0..4)
+        .max_by(|&a, &b| w[a].total_cmp(&w[b]))
+        .expect("four weights");
+    let rest = i64::from(u16::MAX) - q.iter().map(|x| i64::from(*x)).sum::<i64>();
+    q[largest] = (i64::from(q[largest]) + rest) as u16;
+    q
 }
 
 fn union(a: Bounds, b: Bounds) -> Bounds {
@@ -7072,14 +7781,56 @@ fn corners((lo, hi): Bounds) -> [Vec3; 8] {
     })
 }
 
-/// The bounds of a cluster's instances: the item's mesh bounds under each of them.
-fn cluster_bounds(item: &Item, c: &Cluster, mesh_bounds: Option<Bounds>) -> Option<Bounds> {
-    mesh_bounds.and_then(|b| {
-        item.transforms[c.range.start as usize..c.range.end as usize]
-            .iter()
-            .map(|m| transform_bounds(*m, b))
-            .reduce(union)
-    })
+/// The bounds of a cluster's instances: the item's mesh bounds under each of them or, for a
+/// skinned item, each instance's vertices posed by its own palette (`skinned_bounds`) under it.
+fn cluster_bounds(
+    item: &Item,
+    c: &Cluster,
+    mesh_bounds: Option<Bounds>,
+    skin: Option<&GpuSkin>,
+) -> Option<Bounds> {
+    match (skin, item.palette.as_ref()) {
+        (Some(skin), Some(p)) => c
+            .range
+            .clone()
+            .map(|i| {
+                transform_bounds(
+                    item.transforms[i as usize],
+                    skinned_bounds(p.of(i as usize), &skin.boxes),
+                )
+            })
+            .reduce(union),
+        _ => mesh_bounds.and_then(|b| {
+            item.transforms[c.range.start as usize..c.range.end as usize]
+                .iter()
+                .map(|m| transform_bounds(*m, b))
+                .reduce(union)
+        }),
+    }
+}
+
+/// A skinned instance's vertices in model space, under linear blending: the union, over the
+/// joints of its palette, of the joint's bind-space box of the vertices with a weight on it
+/// (`GpuSkin::boxes`) moved by the joint's palette matrix. Conservative for linear-blend
+/// skinning: a vertex `v` with weights `w_k` (0..1, summing to 1) goes to
+/// `sum_k w_k * P[j_k] v`, a convex combination of the `P[j_k] v`, each inside its joint's posed
+/// box (an affine map carries the bind-space box and the vertices in it together); so the
+/// result lies in the convex hull of all the posed boxes, and so in the box round their corners,
+/// which is the union of the posed boxes' bounds. Exact for a rigid vertex (one weight).
+fn skinned_bounds(palette: &[Mat4], boxes: &[Option<Bounds>]) -> Bounds {
+    palette
+        .iter()
+        .zip(boxes)
+        .filter_map(|(p, b)| b.map(|b| transform_bounds(*p, b)))
+        .reduce(union)
+        .unwrap_or((Vec3::ZERO, Vec3::ZERO))
+}
+
+/// The bits an instance's `m3.w` carries (`write_instances`): the first matrix of a skinned
+/// instance's palette in the pool (`Palettes::base`), as scene.wgsl `palette_base` reads it
+/// back; `None` for a plain item (the matrix's own 1.0).
+fn palette_base(item: &Item, index: usize) -> Option<u32> {
+    item.palette.as_ref().map(|p| p.base(index))
 }
 
 /// An item's bounds from where its instances are: each cluster's (`cluster_bounds`), each
@@ -7087,9 +7838,9 @@ fn cluster_bounds(item: &Item, c: &Cluster, mesh_bounds: Option<Bounds>) -> Opti
 /// size. For every item when the scene changed (`update_bounds`) and for an item an instance
 /// of which moved (`update_moved`): a block that kept the bounds of before the move would step
 /// over clusters that should draw.
-fn item_bounds(item: &mut Item, mesh_bounds: Option<Bounds>) {
+fn item_bounds(item: &mut Item, mesh_bounds: Option<Bounds>, skin: Option<&GpuSkin>) {
     for c in 0..item.clusters.len() {
-        item.clusters[c].bounds = cluster_bounds(&*item, &item.clusters[c], mesh_bounds);
+        item.clusters[c].bounds = cluster_bounds(&*item, &item.clusters[c], mesh_bounds, skin);
     }
     for block in &mut item.blocks {
         block.bounds = None;
@@ -7446,6 +8197,16 @@ fn draw_bind_group(
     })
 }
 
+/// The matrices the joint palette pool may hold at most: what one read-only storage binding
+/// takes (`max_storage_buffer_binding_size`; a whole buffer is bound), within the largest buffer.
+fn palette_limit(device: &wgpu::Device) -> u32 {
+    let limits = device.limits();
+    (limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size)
+        / batch::JOINT_BYTES) as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn globals_bind_group(
     device: &wgpu::Device,
@@ -7457,6 +8218,7 @@ fn globals_bind_group(
     grid: &wgpu::Buffer,
     sky: &wgpu::TextureView,
     [room_volume, occupancy, sky_occ]: [&wgpu::TextureView; 3],
+    palettes: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("globals"),
@@ -7497,6 +8259,10 @@ fn globals_bind_group(
             wgpu::BindGroupEntry {
                 binding: 8,
                 resource: wgpu::BindingResource::TextureView(occupancy),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: palettes.as_entire_binding(),
             },
         ],
     })
@@ -7858,6 +8624,18 @@ impl Layouts {
                     texture_entry(6, filterable, D::D3, false),
                     texture_entry(7, filterable, D::D3, false),
                     texture_entry(8, filterable, D::D3, false),
+                    // The joint palettes of the skinned items' instances (common.wgsl `palettes`),
+                    // read in the vertex stage.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             ),
             globals_only: layout("globals only", &[uniform_entry(0, vfs, None)]),
@@ -7965,6 +8743,26 @@ fn vertex_layouts(depth_only: bool) -> [Option<wgpu::VertexBufferLayout<'static>
             array_stride: 64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &INSTANCE,
+        }),
+    ]
+}
+
+/// The buffers of the skinned pipelines (`Pipe::Skinned`): the mesh with every attribute (the
+/// depth and shadow stages pose the normal too, through the one `skin` function), the instance,
+/// nothing in slot 2 (terrain's own), and the skin stream in slot 3: four u16 joints and four
+/// u16 unorm weights a vertex (scene.wgsl `SkinIn`, locations 9 and 10).
+fn skinned_vertex_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 4] {
+    const SKIN: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![9 => Uint16x4, 10 => Unorm16x4];
+    let [mesh, instance] = vertex_layouts(false);
+    [
+        mesh,
+        instance,
+        None,
+        Some(wgpu::VertexBufferLayout {
+            array_stride: batch::SKIN_BYTES,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &SKIN,
         }),
     ]
 }
@@ -8220,6 +9018,8 @@ struct Forward<'a> {
     depth: wgpu::DepthStencilState,
     samples: u32,
     front_cw: bool,
+    /// The skinned twin: `vs_main_skinned`, the skin stream in vertex slot 3.
+    skinned: bool,
 }
 
 fn forward_pipeline(
@@ -8234,15 +9034,21 @@ fn forward_pipeline(
         Some(&l.draw),
         Some(&l.forward),
     ];
+    let buffers = skinned_vertex_layouts();
+    let plain = vertex_layouts(false);
     pipeline(
         device,
         PipelineDesc {
             label: f.label,
             module: module(modules, "scene"),
-            vs: "vs_main",
+            vs: if f.skinned {
+                "vs_main_skinned"
+            } else {
+                "vs_main"
+            },
             fs: Some(f.fs),
             groups: &groups,
-            buffers: &vertex_layouts(false),
+            buffers: if f.skinned { &buffers } else { &plain },
             target: Some(f.target),
             depth: Some(f.depth),
             cull: cull(f.variant % 2 == 1),
@@ -8444,23 +9250,34 @@ impl SampledPipelines {
     ) -> Self {
         let scene = module(modules, "scene");
         let depth_buffers = vertex_layouts(true);
+        let skin_buffers = skinned_vertex_layouts();
         let samples_constant = [("SAMPLES", samples as f64)];
         let depth_groups = [Some(&l.globals), Some(&l.material)];
-        let depth = std::array::from_fn(|variant| {
+        // By variant and by skinned: the skinned stage poses the normal too, so it takes every
+        // mesh attribute and the skin stream.
+        let depth = |variant: usize, skinned: bool| {
             let cutout = variant >= 2;
             pipeline(
                 device,
                 PipelineDesc {
                     label: "depth pre-pass",
                     module: scene,
-                    vs: "vs_depth",
+                    vs: if skinned {
+                        "vs_depth_skinned"
+                    } else {
+                        "vs_depth"
+                    },
                     fs: cutout.then_some(if samples > 1 {
                         coverage.stage("fs_depth_cutout")
                     } else {
                         "fs_depth_cutout_1x"
                     }),
                     groups: &depth_groups[..1 + cutout as usize],
-                    buffers: &depth_buffers,
+                    buffers: if skinned {
+                        &skin_buffers
+                    } else {
+                        &depth_buffers
+                    },
                     target: None,
                     depth: Some(depth_state(
                         true,
@@ -8477,8 +9294,8 @@ impl SampledPipelines {
                     front_cw: false,
                 },
             )
-        });
-        let forward = std::array::from_fn(|variant| {
+        };
+        let forward = |variant: usize, skinned: bool| {
             // Cutout: the pre-pass already decided coverage; Equal keeps
             // exactly those samples and needs no alpha test here.
             let compare = if variant >= 2 {
@@ -8498,10 +9315,11 @@ impl SampledPipelines {
                     depth: depth_state(false, compare, Default::default()),
                     samples,
                     front_cw: false,
+                    skinned,
                 },
             )
-        });
-        let transparent = std::array::from_fn(|double_sided| {
+        };
+        let transparent = |double_sided: usize, skinned: bool| {
             forward_pipeline(
                 device,
                 l,
@@ -8518,9 +9336,10 @@ impl SampledPipelines {
                     depth: depth_state(false, wgpu::CompareFunction::LessEqual, Default::default()),
                     samples,
                     front_cw: false,
+                    skinned,
                 },
             )
-        });
+        };
         let blend = |src_factor, dst_factor| wgpu::ColorTargetState {
             format: HDR,
             blend: Some(wgpu::BlendState {
@@ -8537,7 +9356,7 @@ impl SampledPipelines {
             }),
             write_mask: wgpu::ColorWrites::ALL,
         };
-        let glass = [
+        let glass: [[[wgpu::RenderPipeline; 2]; 2]; 2] = [
             (
                 "fs_glass_transmit",
                 blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::Src),
@@ -8549,24 +9368,27 @@ impl SampledPipelines {
         ]
         .map(|(fs, target)| {
             std::array::from_fn(|double_sided| {
-                forward_pipeline(
-                    device,
-                    l,
-                    modules,
-                    Forward {
-                        label: "glass",
-                        fs,
-                        variant: double_sided,
-                        target: target.clone(),
-                        depth: depth_state(
-                            false,
-                            wgpu::CompareFunction::LessEqual,
-                            Default::default(),
-                        ),
-                        samples,
-                        front_cw: false,
-                    },
-                )
+                std::array::from_fn(|skinned| {
+                    forward_pipeline(
+                        device,
+                        l,
+                        modules,
+                        Forward {
+                            label: "glass",
+                            fs,
+                            variant: double_sided,
+                            target: target.clone(),
+                            depth: depth_state(
+                                false,
+                                wgpu::CompareFunction::LessEqual,
+                                Default::default(),
+                            ),
+                            samples,
+                            front_cw: false,
+                            skinned: skinned == 1,
+                        },
+                    )
+                })
             })
         });
         let multisampled = samples > 1;
@@ -8599,10 +9421,16 @@ impl SampledPipelines {
             },
         );
         Self {
-            depth,
-            forward,
-            transparent,
-            glass,
+            depth: std::array::from_fn(|v| depth(v, false)),
+            forward: std::array::from_fn(|v| forward(v, false)),
+            transparent: std::array::from_fn(|ds| transparent(ds, false)),
+            glass: std::array::from_fn(|k| std::array::from_fn(|s| glass[k][s][0].clone())),
+            skin: SkinPipelines {
+                depth: std::array::from_fn(|v| depth(v, true)),
+                forward: std::array::from_fn(|v| forward(v, true)),
+                transparent: std::array::from_fn(|ds| transparent(ds, true)),
+                glass: std::array::from_fn(|k| std::array::from_fn(|s| glass[k][s][1].clone())),
+            },
             terrain: terrain::pipeline_for(device, l, modules, samples, false),
             impostor: [
                 impostor_pipeline(
@@ -8696,20 +9524,25 @@ impl Pipelines {
                 0 => Float32x3, 1 => Unorm8x4, 2 => Float32, 3 => Float32x3, 4 => Unorm8x4, 5 => Float32
             ],
         };
-        let shadow = |fs: Option<&str>, material: bool| {
+        let skin_buffers = skinned_vertex_layouts();
+        let shadow = |fs: Option<&str>, material: bool, skinned: bool| {
             pipeline(
                 device,
                 PipelineDesc {
                     label: "shadow",
                     module: module(modules, "scene"),
-                    vs: "vs_shadow",
+                    vs: if skinned {
+                        "vs_shadow_skinned"
+                    } else {
+                        "vs_shadow"
+                    },
                     fs,
                     groups: &[
                         Some(&l.globals),
                         material.then_some(&l.material),
                         Some(&l.cascade),
                     ],
-                    buffers: &buffers,
+                    buffers: if skinned { &skin_buffers } else { &buffers },
                     target: None,
                     // Slope-scaled bias against acne on surfaces at grazing
                     // sun angles; the normal offset in scene.wgsl does the rest.
@@ -8730,7 +9563,7 @@ impl Pipelines {
                 },
             )
         };
-        let reflect = std::array::from_fn(|variant| {
+        let reflect = |variant: usize, skinned: bool| {
             forward_pipeline(
                 device,
                 l,
@@ -8743,9 +9576,10 @@ impl Pipelines {
                     depth: depth_state(true, wgpu::CompareFunction::Less, Default::default()),
                     samples: 1,
                     front_cw: true,
+                    skinned,
                 },
             )
-        });
+        };
         let post = [Some(&l.globals), Some(&l.post)];
         let air = [Some(&l.globals), Some(&l.shafts)];
         let add = wgpu::ColorTargetState {
@@ -8762,12 +9596,25 @@ impl Pipelines {
         };
         Self {
             shadow: [
-                shadow(None, false),
-                shadow(Some("fs_shadow_cutout"), true),
-                shadow(Some("fs_shadow_glass"), false),
-                shadow(Some("fs_shadow_dither"), false),
+                shadow(None, false, false),
+                shadow(Some("fs_shadow_cutout"), true, false),
+                shadow(Some("fs_shadow_glass"), false, false),
+                shadow(Some("fs_shadow_dither"), false, false),
             ],
-            reflect,
+            skin_shadow: std::array::from_fn(|c| {
+                shadow(
+                    [
+                        None,
+                        Some("fs_shadow_cutout"),
+                        Some("fs_shadow_glass"),
+                        Some("fs_shadow_dither"),
+                    ][c],
+                    c == 1,
+                    true,
+                )
+            }),
+            reflect: std::array::from_fn(|v| reflect(v, false)),
+            skin_reflect: std::array::from_fn(|v| reflect(v, true)),
             reflect_ground: ground_pipeline(device, l, modules, "fs_reflect_ground", 1, 0),
             reflect_terrain: terrain::pipeline_for(device, l, modules, 1, true),
             reflect_impostor: impostor_pipeline(

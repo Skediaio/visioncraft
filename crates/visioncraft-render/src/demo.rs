@@ -31,6 +31,7 @@ impl MeshData {
             face_ids: Some(&self.face_ids),
             uvs: Some(&self.uvs),
             wind: Some(&self.wind),
+            skin: None,
         }
     }
 

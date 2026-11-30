@@ -357,6 +357,7 @@ fn upload_plant_mesh_with(
         face_ids: occlusion.as_deref(),
         uvs: Some(&p.uvs),
         wind: Some(&p.wind),
+        skin: None,
     };
     r.add_mesh(&mesh).ok()
 }
@@ -550,6 +551,7 @@ fn upload_uvs(
         face_ids: face_ids.then_some(d.face_ids.as_slice()),
         uvs,
         wind: None,
+        skin: None,
     };
     r.add_mesh(&mesh).ok()
 }
