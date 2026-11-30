@@ -29,6 +29,88 @@ pub const SUN_DISC_RADIUS: f32 = 0.5 * std::f32::consts::PI / 180.0;
 /// night scales it with `Renderer::set_ambient_floor` (0: none).
 pub const NIGHT: Vec3 = Vec3::new(0.012, 0.018, 0.04);
 
+/// The illuminance of the twilight sky on open ground with the sun on the
+/// horizon (lux): about 400 (USNO Circular 171; the same figure `twilight`
+/// fades out by 10 per 3 degrees). The moon lights the sky instead of the
+/// sun once its light on the ground exceeds this times `twilight` of the
+/// sun's elevation: with a full moon (0.27 lux) from about -9 degrees.
+pub const TWILIGHT_LUX: f32 = 400.0;
+
+/// The moon's angular radius as drawn: 0.26 degrees (its diameter is 0.52).
+pub const MOON_DISC_RADIUS: f32 = 0.26 * std::f32::consts::PI / 180.0;
+
+/// The moon (`Renderer::set_moon`): a disc in the sky with its phase, a
+/// directional light of its own (the shadows' when the sun is down), and the
+/// light of the sky once it outshines the sun's twilight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moon {
+    /// Unit vector from the scene towards the moon (world, Y up). Below the
+    /// horizon the moon does nothing.
+    pub direction: Vec3,
+    /// Lit fraction of the disc, 0 (new) to 1 (full).
+    pub illuminated: f32,
+    /// Whether the moon is waxing. The lit side is drawn towards the sun, which
+    /// fixes it; this is only read when the sun stands within a hair of the
+    /// moon's direction or of its opposite (a full or a new moon, where the
+    /// phase is a point anyway).
+    pub waxing: bool,
+    /// Illuminance on a surface facing the moon (lux) at the ground: about
+    /// 0.25 for a full moon high up (`moon_illuminance`). The moon's light,
+    /// its disc and its sky are all in proportion to it.
+    pub illuminance_lux: f32,
+}
+
+/// Illuminance on open ground (lux) from the moon at the zenith, for the lit
+/// fraction of its disc `illuminated` (0 new .. 1 full): the moon's visual
+/// magnitude m at phase angle a in degrees, m = -12.74 + 0.026 a + 4e-9 a^4,
+/// a fit in wide use (it gives -12.7 for the full moon and -10.1 for a
+/// quarter), as illuminance outside the atmosphere (2.54e-6 lux at magnitude
+/// 0), through the clear air of `Sun::from_angles` at the zenith. A full
+/// moon high up gives about a quarter lux here, a quarter moon a twelfth of
+/// that: darker than a Lambert sphere (0.32), as the lunar surface is. The
+/// fit is not made for a thin crescent and bottoms out near new moon at
+/// 7e-5 lux, a three-thousandth of the full moon (earthshine's order). A
+/// host with its own ephemeris passes what it computes instead.
+pub fn moon_illuminance(illuminated: f32) -> f32 {
+    let alpha = (2.0 * illuminated.clamp(0.0, 1.0) - 1.0)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    let magnitude = -12.74 + 0.026 * alpha + 4.0e-9 * alpha.powi(4);
+    let outside = 2.54e-6 * 10f32.powf(-0.4 * magnitude);
+    outside * Sun::from_angles(0.0, 90.0).illuminance / SUN_TOP_LUX
+}
+
+impl Moon {
+    /// The sun at the moon's elevation: the colour and the illuminance the air
+    /// mass leaves of sunlight there.
+    pub fn sunlight(&self) -> Sun {
+        Sun::from_angles(0.0, self.direction.y.clamp(-1.0, 1.0).asin().to_degrees())
+    }
+
+    /// The moon as the directional light it is: the given illuminance, in the
+    /// colour of sunlight at the moon's elevation (the air mass reddens a low
+    /// moon as it does a low sun).
+    pub fn as_sun(&self) -> Sun {
+        Sun {
+            direction: self.direction,
+            illuminance: self.illuminance_lux,
+            color: self.sunlight().color,
+        }
+    }
+
+    /// The phase angle's cosine and sine from the lit fraction k: cos = 2k - 1
+    /// (1 full, -1 new), sin = 2 sqrt(k (1 - k)).
+    pub fn phase(&self) -> (f32, f32) {
+        let k = self.illuminated.clamp(0.0, 1.0);
+        (2.0 * k - 1.0, 2.0 * (k * (1.0 - k)).sqrt())
+    }
+}
+
+/// Solar illuminance at the top of the atmosphere (lux): 128 klx (Filament documentation,
+/// "Physically based units"), what `Sun::from_angles` dims by the air mass.
+pub const SUN_TOP_LUX: f32 = 128_000.0;
+
 /// Directional sun light.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sun {
@@ -71,7 +153,7 @@ impl Sun {
         let lum = luminance(transmittance);
         Sun {
             direction,
-            illuminance: 128_000.0 * lum,
+            illuminance: SUN_TOP_LUX * lum,
             color: transmittance / lum,
         }
     }
@@ -359,6 +441,61 @@ mod tests {
         assert!(luminance(up) > luminance(down));
         // Diffuse sky on a horizontal surface: 5-40 klx on a clear day.
         assert!((5_000.0..40_000.0).contains(&luminance(up)), "{up}");
+    }
+
+    #[test]
+    fn moon_illuminance_follows_the_phase() {
+        // A full moon high up: about a quarter lux on open ground.
+        let full = moon_illuminance(1.0);
+        assert!((0.22..0.30).contains(&full), "{full}");
+        // A quarter moon: about a twelfth of the full moon, darker than half of
+        // a Lambert sphere (0.32), and brighter than a thin crescent.
+        let quarter = moon_illuminance(0.5);
+        assert!(quarter < full / 10.0 && quarter > full / 20.0, "{quarter}");
+        assert!(quarter > moon_illuminance(0.25) * 2.0, "{quarter}");
+        // Rising with the lit fraction, nothing at new, clamped outside 0..1.
+        let mut last = 0.0;
+        for i in 0..=20 {
+            let e = moon_illuminance(i as f32 / 20.0);
+            assert!(e >= last, "{}: {e} < {last}", i);
+            last = e;
+        }
+        assert!(moon_illuminance(0.0) < 1e-4, "{}", moon_illuminance(0.0));
+        assert_eq!(moon_illuminance(-1.0), moon_illuminance(0.0));
+        assert_eq!(moon_illuminance(2.0), full);
+    }
+
+    #[test]
+    fn moon_light_and_phase() {
+        let moon = Moon {
+            direction: Sun::from_angles(120.0, 30.0).direction,
+            illuminated: 0.75,
+            waxing: true,
+            illuminance_lux: 0.1,
+        };
+        let sun = moon.as_sun();
+        // The light comes from the moon, with the given illuminance and the
+        // sun's colour at its elevation.
+        assert_eq!(sun.direction, moon.direction);
+        assert_eq!(sun.illuminance, 0.1);
+        assert_eq!(sun.color, Sun::from_angles(0.0, 30.0).color);
+        assert!((crate::sky::luminance(sun.color) - 1.0).abs() < 1e-4);
+        // The phase angle: full 0, quarter 90, new 180 degrees.
+        let angle = |k: f32| {
+            let (c, s) = Moon {
+                direction: Vec3::Y,
+                illuminated: k,
+                waxing: false,
+                illuminance_lux: 0.0,
+            }
+            .phase();
+            s.atan2(c).to_degrees()
+        };
+        assert!(angle(1.0).abs() < 1e-3, "{}", angle(1.0));
+        assert!((angle(0.5) - 90.0).abs() < 1e-3, "{}", angle(0.5));
+        assert!((angle(0.0) - 180.0).abs() < 1e-3, "{}", angle(0.0));
+        assert!((angle(0.75) - 60.0).abs() < 1e-3, "{}", angle(0.75));
+        assert!((MOON_DISC_RADIUS.to_degrees() - 0.26).abs() < 1e-4);
     }
 
     #[test]
