@@ -114,13 +114,17 @@ Recipe, a time-of-day drag:
   are all culled by distance and none dissolving is left out, which halves that stage on the
   town. An item with an impostor draws those clusters as impostors, so there they still get
   their sort keys (a distance and a dot product) and nothing else.
-- **One vertex buffer and one index buffer** for the static meshes (`batch.rs` `MeshRanges`): a
+- **Shared arenas of vertices and indices** for the static meshes (`batch.rs` `MeshRanges`): a
   mesh holds a range of each, a draw names its index range and its base vertex, and a pass binds
-  the two buffers once (again only when a mesh of another arena follows). A mesh replaced by as
-  much or less data stays where it is; more takes a new range and the old one is freed (freed
-  ranges join their neighbours). An arena that is full grows, and its meshes keep their place,
-  until it is at the device's largest buffer; then a second one starts. Terrain chunks are in
-  the arenas too; only their layer weights (vertex slot 2) keep a buffer each.
+  an arena's buffers once (again only when a mesh of another arena follows: within a pipeline
+  the batches draw by arena, front to back inside it). A mesh replaced by as much or less data
+  stays where it is; more takes a new range and the old one is freed (freed ranges join their
+  neighbours). An arena that is full doubles by copy, and its meshes keep their place, while it
+  stays within `ARENA_COPY_LIMIT` (2 Mi vertices) and the device's largest buffer; past either a
+  new one starts beside it, and nothing large is copied. `Renderer::reserve_meshes` sizes arenas
+  to what a host knows is coming, before the uploads (`docs/decisions.md`, 30 November 2026).
+  Terrain chunks are in the arenas too; only their layer weights (vertex slot 2) keep a buffer
+  each.
 - **One material table** (a read-only storage buffer, group 1 binding 0): every material's
   parameters by row, the endless ground's own being row 0. Group 1 is a material's *texture
   set*, one bind group per set of six maps, shared by every material with those maps: all
