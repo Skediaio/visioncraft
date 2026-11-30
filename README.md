@@ -45,7 +45,7 @@ Dependencies point downwards only.
 | `crates/visioncraft-flora` | Procedural, deterministic plant meshes and textures. |
 | `crates/visioncraft-automation` | Command execution, JSON-lines and MCP protocols, control channel to a running window. |
 | `tools/visioncraft-assets` | Offline tool that builds the asset library. |
-| `tools/release` | The release pipeline's helpers: the tag checks and the release notes. |
+| `tools/release` | The release pipeline's helpers: the tag checks, the release notes and the AppImage (`cargo xtask`). |
 | `assets/` | The asset library (not in git, see below) and its [attribution](assets/ATTRIBUTION.md). |
 
 Rules are in [AGENTS.md](AGENTS.md). Code attribution is in [ATTRIBUTION.md](ATTRIBUTION.md).
