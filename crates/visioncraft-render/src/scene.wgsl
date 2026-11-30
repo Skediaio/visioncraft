@@ -65,6 +65,7 @@ struct Material {
     flags: vec4<u32>,      // x texture bits (1 base, 2 normal, 4 orm, 8 roughness, 16 metallic, 32 occlusion, 64 height in the occlusion slot), y double-sided, z macro variation (f32 bits), w mowing stripes (cm | deg << 16)
     relief: vec4<f32>,     // x parallax depth of the height map (m; 0 off), yz true north's direction on the ground (x, z; unit), w puddles may form (0/1)
     aging: vec4<f32>,      // how strongly dirt, moss, wear and rain streaks show (0..1 each; all 0 off)
+    occlusion: vec4<f32>,  // x strength of the maps' occlusion (1: as authored), y the ORM map's red channel is occlusion (0/1), zw unused
 }
 // Every material's parameters in one table (lib.rs `Renderer::materials`), by row: 0 the
 // endless ground's own, then one per material id. Group 1 binding 0 of every texture set is
@@ -1261,7 +1262,21 @@ fn surface(in: Varying, front: bool, ground: bool, d: Derivs) -> Surface {
     if (bits & 32u) != 0u {
         ao_map = sample_lookup(ao_tex, ao_smp, l).r;
     }
-    s.ao = orm.r * ao_map;
+    // The occlusion of the maps, as glTF applies `occlusionTexture.strength`: 1 + strength *
+    // (o - 1). glTF leaves the red channel of a metallic-roughness texture undefined (an
+    // exporter fills it with 0 or 1), so it is occlusion only where the material says so
+    // (`orm_ao`); the library's, 3dcraft's, flora and terrain materials pack a real occlusion map
+    // there. A strength of 1 is the product of before, kept as it was so their bits do not move.
+    var orm_ao = 1.0;
+    if ((bits & 4u) != 0u && material.occlusion.y != 0.0) {
+        orm_ao = orm.r;
+    }
+    let strength = material.occlusion.x;
+    if (strength == 1.0) {
+        s.ao = orm_ao * ao_map;
+    } else {
+        s.ao = (1.0 + strength * (orm_ao - 1.0)) * (1.0 + strength * (ao_map - 1.0));
+    }
     // Gloss is an artist offset: positive makes the surface glossier.
     s.roughness = clamp(material.params.y * orm.g * rough_map - material.params.w, 0.045, 1.0);
     s.metallic = clamp(material.params.x * orm.b * metal_map, 0.0, 1.0);
