@@ -4755,9 +4755,9 @@ impl Renderer {
         item.transforms = order.iter().map(|&i| instances[i as usize]).collect();
         // A skinned item: the same number of instances keep their palettes, each where its
         // matrix goes (an instance is its matrix: one given again takes the palette of the one
-        // that stood there, one that is new takes a palette left over); another number gets
-        // new ones (identity), in a range of the pool that fits them (or none:
-        // `take_palette_error`).
+        // that stood there, one that is new takes a palette left over); another number gets a
+        // range that fits them, in which the instances that stay keep theirs too and the new
+        // ones are at identity (or no range: `take_palette_error`).
         let mut upload_palettes = false;
         if let Some(joints) = item.palette.as_ref().map(|p| p.joints) {
             if n as usize == item.palette.as_ref().map_or(0, |p| p.slots.len()) {
@@ -4788,9 +4788,37 @@ impl Renderer {
                     })
                     .collect();
             } else {
-                self.free_palettes(&mut item);
+                // Another number of instances: a new block (or none: `take_palette_error`), in
+                // which an instance whose matrix was there before keeps the palette of the one
+                // that stood there (an instance is its matrix, as above), wherever the sort put
+                // it; only the others are at identity.
+                let Some(mut before) = item.palette.take() else {
+                    unreachable!("skinned")
+                };
+                self.palettes
+                    .ranges
+                    .release(before.block.first, before.block.count);
+                let mut taken = vec![false; old.len()];
+                let carried: Vec<Option<usize>> = item
+                    .transforms
+                    .iter()
+                    .map(|m| {
+                        old.iter()
+                            .enumerate()
+                            .find_map(|(k, o)| (!taken[k] && o == m).then_some(k))
+                    })
+                    .collect();
                 upload_palettes = match self.give_palettes(&mut item, joints) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        let p = item.palette.as_mut().expect("skinned");
+                        let joints = p.joints as usize;
+                        for (i, k) in carried.iter().enumerate() {
+                            if let Some(k) = k {
+                                p.cpu[i * joints..(i + 1) * joints].copy_from_slice(before.of(*k));
+                            }
+                        }
+                        true
+                    }
                     Err(e) => {
                         self.palette_error = Some(e);
                         false
