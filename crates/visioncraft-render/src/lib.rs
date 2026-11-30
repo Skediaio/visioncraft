@@ -12690,4 +12690,1090 @@ mod tests {
         };
         assert!(glass.transparent() && !glass.cutout());
     }
+
+    // ---- skinning -------------------------------------------------------------
+
+    /// An owned mesh with a skin, for the tests (`mesh`).
+    #[derive(Clone)]
+    struct OwnedSkin {
+        positions: Vec<[f32; 3]>,
+        normals: Vec<[f32; 3]>,
+        indices: Vec<u32>,
+        joints: Vec<[u16; 4]>,
+        weights: Vec<[f32; 4]>,
+        palette: u16,
+    }
+
+    impl OwnedSkin {
+        fn mesh(&self) -> Mesh<'_> {
+            Mesh {
+                positions: &self.positions,
+                normals: &self.normals,
+                indices: &self.indices,
+                skin: Some(MeshSkin {
+                    palette: self.palette,
+                    joints: &self.joints,
+                    weights: &self.weights,
+                }),
+                ..Default::default()
+            }
+        }
+
+        /// Its palette with every joint at rest.
+        fn rest(&self) -> Vec<Mat4> {
+            vec![Mat4::IDENTITY; self.palette as usize]
+        }
+    }
+
+    /// A quad of its own four vertices with a flat normal, wound to face the normal.
+    fn push_quad(
+        p: &mut Vec<[f32; 3]>,
+        n: &mut Vec<[f32; 3]>,
+        ix: &mut Vec<u32>,
+        corners: [Vec3; 4],
+        normal: Vec3,
+    ) {
+        let first = p.len() as u32;
+        for c in corners {
+            p.push(c.to_array());
+            n.push(normal.to_array());
+        }
+        let facing = (corners[1] - corners[0])
+            .cross(corners[2] - corners[0])
+            .dot(normal)
+            >= 0.0;
+        let order: [u32; 6] = if facing {
+            [0, 1, 2, 0, 2, 3]
+        } else {
+            [0, 2, 1, 0, 3, 2]
+        };
+        ix.extend(order.map(|i| first + i));
+    }
+
+    /// The "arm": a square tube 0.2 m thick along +x from 0 to 2 m, `segments` links long,
+    /// every side and cap a flat quad. Joint 0 stands at the origin, joint 1 at x = 1. Rigid
+    /// weights: joint 0 alone up to 1 m, joint 1 alone after (exact in unorm16); else blended
+    /// over 0.8 < x < 1.2.
+    fn arm(rigid: bool, segments: u32) -> OwnedSkin {
+        let (mut p, mut n, mut ix) = (Vec::new(), Vec::new(), Vec::new());
+        let h = 0.1;
+        let ring = [[-h, -h], [h, -h], [h, h], [-h, h]];
+        let at = |x: f32, c: [f32; 2]| Vec3::new(x, c[0], c[1]);
+        for s in 0..4 {
+            let (a, b) = (ring[s], ring[(s + 1) % 4]);
+            let normal = Vec3::new(0.0, (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5).normalize();
+            for i in 0..segments {
+                let (x0, x1) = (
+                    2.0 * i as f32 / segments as f32,
+                    2.0 * (i + 1) as f32 / segments as f32,
+                );
+                push_quad(
+                    &mut p,
+                    &mut n,
+                    &mut ix,
+                    [at(x0, a), at(x1, a), at(x1, b), at(x0, b)],
+                    normal,
+                );
+            }
+        }
+        for (x, normal) in [(0.0, Vec3::NEG_X), (2.0, Vec3::X)] {
+            let corners: [Vec3; 4] = std::array::from_fn(|k| at(x, ring[k]));
+            push_quad(&mut p, &mut n, &mut ix, corners, normal);
+        }
+        let weights = p
+            .iter()
+            .map(|q| {
+                let x = q[0];
+                if rigid {
+                    if x < 1.0 {
+                        [1.0, 0.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0, 0.0]
+                    }
+                } else {
+                    let t = ((x - 0.8) / 0.4).clamp(0.0, 1.0);
+                    [1.0 - t, t, 0.0, 0.0]
+                }
+            })
+            .collect();
+        OwnedSkin {
+            joints: vec![[0, 1, 0, 0]; p.len()],
+            positions: p,
+            normals: n,
+            indices: ix,
+            weights,
+            palette: 2,
+        }
+    }
+
+    /// A chain of `joints` links along +x, 0.1 m each and 0.05 m thick: every vertex is moved
+    /// by its link's joint alone.
+    fn chain(joints: u16) -> OwnedSkin {
+        let mut m = demo::MeshData::default();
+        for j in 0..joints {
+            let x = 0.1 * f32::from(j);
+            m.add_box(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 0.1, 0.05, 0.05));
+        }
+        let joint_of = |x: f32| (x / 0.1) as u16;
+        OwnedSkin {
+            joints: m
+                .positions
+                .iter()
+                .map(|p| [joint_of(p[0]).min(joints - 1), 0, 0, 0])
+                .collect(),
+            positions: m.positions.clone(),
+            normals: m.normals.clone(),
+            indices: m.indices.clone(),
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; m.positions.len()],
+            palette: joints,
+        }
+    }
+
+    /// The arm's palette: joint 0 at rest, joint 1 turned `degrees` about z around x = 1.
+    fn swing(degrees: f32) -> Vec<Mat4> {
+        let about = Mat4::from_translation(Vec3::X)
+            * Mat4::from_rotation_z(degrees.to_radians())
+            * Mat4::from_translation(Vec3::NEG_X);
+        vec![Mat4::IDENTITY, about]
+    }
+
+    /// The chain's palette with every link turned `degrees` about z from the one before it,
+    /// each about its own start (a chain that curls up); 0: the bind pose.
+    fn curl(joints: u16, degrees: f32) -> Vec<Mat4> {
+        let (step, turn) = (0.1, Mat4::from_rotation_z(degrees.to_radians()));
+        let mut g = Mat4::IDENTITY;
+        (0..joints)
+            .map(|j| {
+                if j > 0 {
+                    g *= Mat4::from_translation(Vec3::X * step);
+                }
+                g *= turn;
+                g * Mat4::from_translation(Vec3::NEG_X * (step * f32::from(j)))
+            })
+            .collect()
+    }
+
+    /// Where the CPU puts a skinned mesh's vertices under `palette` (`MeshSkin`'s formula,
+    /// with the weights as given).
+    fn skinned_positions(mesh: &Mesh, palette: &[Mat4]) -> Vec<Vec3> {
+        let skin = mesh.skin.as_ref().expect("skinned");
+        mesh.positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let v = Vec3::from(*p);
+                (0..4)
+                    .map(|k| {
+                        palette[skin.joints[i][k] as usize].transform_point3(v) * skin.weights[i][k]
+                    })
+                    .sum::<Vec3>()
+            })
+            .collect()
+    }
+
+    /// An arm scene (`mover_scene` without snow): MEDIUM, two cascades, the last one cached
+    /// round the eye; the endless ground; the sun at 45 degrees from azimuth 200, so shadows
+    /// fall towards the camera; a camera that sees the arm, 1 m up and 2 m ahead, and the
+    /// ground it shades.
+    fn look_at_arm(r: &mut Renderer) {
+        r.resize(64, 36);
+        r.set_quality(Quality::MEDIUM);
+        r.set_ground(Some(Ground::default()));
+        r.set_sun(&Sun::from_angles(200.0, 45.0));
+        let (view, proj, eye) = demo::camera(
+            Vec3::new(0.8, 1.7, -1.5),
+            Vec3::new(1.0, 0.5, 2.0),
+            64.0 / 36.0,
+        );
+        r.set_camera(view, proj, eye);
+    }
+
+    /// The arm as a skinned item in front of the camera: the renderer, the item, the mesh.
+    fn arm_scene(rigid: bool) -> (wgpu::Device, wgpu::Queue, Renderer, ItemId, OwnedSkin) {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        look_at_arm(&mut r);
+        let material = r.add_material(&Material::default());
+        let arm = arm(rigid, 20);
+        let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        let at = Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0));
+        let item = r
+            .add_skinned_item(mesh, material, &[at])
+            .expect("skinned item");
+        (device, queue, r, item, arm)
+    }
+
+    /// A few frames for the sky and the environment to settle, then the picture: the same
+    /// for a scene that did not change.
+    fn settled(
+        r: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        name: &str,
+    ) -> Vec<u8> {
+        for _ in 0..30 {
+            frame(device, queue, r);
+        }
+        snap(r, device, queue, name)
+    }
+
+    /// One frame's picture (64x36), kept as `name.png` in the directory
+    /// `VISIONCRAFT_TEST_PICTURES` names when it is set (to look at what a test saw).
+    fn snap(r: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, name: &str) -> Vec<u8> {
+        let px = pixels(r, device, queue, 64, 36);
+        if let Some(dir) = std::env::var_os("VISIONCRAFT_TEST_PICTURES") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            let file = std::fs::File::create(&path).expect("picture file");
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 64, 36);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("header")
+                .write_image_data(&px)
+                .expect("png");
+        }
+        px
+    }
+
+    fn item_of(r: &Renderer, id: ItemId) -> &Item {
+        r.items[id.0 as usize].as_ref().expect("item")
+    }
+
+    /// How two pictures differ: the pixels that do (how many, and the first), or `None`.
+    fn picture_difference(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+        let differing: Vec<usize> = a
+            .chunks(4)
+            .zip(b.chunks(4))
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .map(|(i, _)| i)
+            .collect();
+        differing.first().map(|&first| (differing.len(), first))
+    }
+
+    fn assert_same_picture(a: &[u8], b: &[u8], what: &str) {
+        if let Some((n, first)) = picture_difference(a, b) {
+            panic!("{what}: {n} pixels differ, the first one at index {first}");
+        }
+    }
+
+    fn assert_other_picture(a: &[u8], b: &[u8], what: &str) {
+        assert!(
+            picture_difference(a, b).is_some(),
+            "{what}: the pictures are the same"
+        );
+    }
+
+    /// The vertex fetch's unorm16: `n / 65535`.
+    fn unorm(n: u16) -> f32 {
+        f32::from(n) / 65535.0
+    }
+
+    /// Whether `v` lies in `b`, `tol` of slack each way.
+    fn inside(v: Vec3, (lo, hi): Bounds, tol: f32) -> bool {
+        (v - lo + Vec3::splat(tol)).min_element() >= 0.0
+            && (hi + Vec3::splat(tol) - v).min_element() >= 0.0
+    }
+
+    const SKIN_TEST_WGSL: &str = r#"
+struct SkinVertex { position: vec4<f32>, normal: vec4<f32>, joints: vec4<u32>, weights: vec4<f32>, }
+struct SkinResult { position: vec4<f32>, normal: vec4<f32>, }
+@group(1) @binding(0) var<storage, read> src: array<SkinVertex>;
+@group(1) @binding(1) var<storage, read_write> dst: array<SkinResult>;
+@compute @workgroup_size(64)
+fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= arrayLength(&src) {
+        return;
+    }
+    let v = src[id.x];
+    let s = skin(v.position.xyz, v.normal.xyz, v.joints, v.weights, 0u);
+    dst[id.x] = SkinResult(vec4<f32>(s.position, 1.0), vec4<f32>(s.normal, 0.0));
+}
+"#;
+
+    /// common.wgsl `skin` is the closed form: every vertex of the blended arm, posed by joint
+    /// 1's quarter turn, is where the CPU formula (with the weights as given, so the unorm16
+    /// rounding counts) puts it, within 1e-4 m; the normals too, normalised. The weights are
+    /// what the vertex fetch gives: the stream `pack_mesh` made.
+    #[test]
+    fn the_shader_skins_a_vertex_as_the_closed_form_does() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let arm = arm(false, 20);
+        let mesh = arm.mesh();
+        let packed = pack_mesh(&mesh).expect("packs");
+        let stream = &packed.skin.as_ref().expect("skin").stream;
+        let n = mesh.positions.len();
+        assert_eq!(stream.len(), n * batch::SKIN_BYTES as usize);
+        let u16s = |at: usize| -> [u16; 4] {
+            std::array::from_fn(|k| {
+                u16::from_le_bytes([stream[at + 2 * k], stream[at + 2 * k + 1]])
+            })
+        };
+        let mut src = Vec::new();
+        for (i, (p, normal)) in mesh.positions.iter().zip(mesh.normals).enumerate() {
+            for f in [p[0], p[1], p[2], 1.0, normal[0], normal[1], normal[2], 0.0] {
+                src.extend_from_slice(&f.to_le_bytes());
+            }
+            for j in u16s(i * 16) {
+                src.extend_from_slice(&u32::from(j).to_le_bytes());
+            }
+            for w in u16s(i * 16 + 8) {
+                src.extend_from_slice(&unorm(w).to_le_bytes());
+            }
+        }
+        let palette = swing(90.0);
+        let mut palette_bytes = Vec::new();
+        for m in &palette {
+            palette_bytes.extend(m.to_cols_array().into_iter().flat_map(f32::to_le_bytes));
+        }
+        let buffer = |bytes: &[u8], usage| {
+            let b = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes.len() as u64,
+                usage,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&b, 0, bytes);
+            b
+        };
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let src = buffer(&src, storage);
+        let palette_buffer = buffer(&palette_bytes, storage);
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (n * 32) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (n * 32) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        // The module is common.wgsl (the `palettes` at group 0 binding 9) and the test's stage.
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("skin test"),
+            source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{SKIN_TEST_WGSL}").into()),
+        });
+        let entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries,
+            })
+        };
+        let group0 = layout(&[entry(9, true)]);
+        let group1 = layout(&[entry(0, true), entry(1, false)]);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&group0), Some(&group1)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("cs_skin"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bind = |l, entries: &[wgpu::BindGroupEntry]| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: l,
+                entries,
+            })
+        };
+        let bind0 = bind(
+            &group0,
+            &[wgpu::BindGroupEntry {
+                binding: 9,
+                resource: palette_buffer.as_entire_binding(),
+            }],
+        );
+        let bind1 = bind(
+            &group1,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: out.as_entire_binding(),
+                },
+            ],
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind0, &[]);
+            pass.set_bind_group(1, &bind1, &[]);
+            pass.dispatch_workgroups(n.div_ceil(64) as u32, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, (n * 32) as u64);
+        queue.submit(Some(encoder.finish()));
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |res| res.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let bytes = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped")
+            .to_vec();
+        let expected = skinned_positions(&mesh, &palette);
+        let skin = mesh.skin.as_ref().expect("skinned");
+        let (mut worst_p, mut worst_n) = (0.0f32, 0.0f32);
+        for i in 0..n {
+            let f = |at: usize| {
+                f32::from_le_bytes([
+                    bytes[i * 32 + at],
+                    bytes[i * 32 + at + 1],
+                    bytes[i * 32 + at + 2],
+                    bytes[i * 32 + at + 3],
+                ])
+            };
+            let gpu_p = Vec3::new(f(0), f(4), f(8));
+            let gpu_n = Vec3::new(f(16), f(20), f(24));
+            worst_p = worst_p.max((gpu_p - expected[i]).length());
+            let normal = (0..4)
+                .map(|k| {
+                    palette[skin.joints[i][k] as usize]
+                        .transform_vector3(Vec3::from(mesh.normals[i]))
+                        * skin.weights[i][k]
+                })
+                .sum::<Vec3>()
+                .normalize();
+            worst_n = worst_n.max((gpu_n - normal).length());
+        }
+        assert!(
+            worst_p <= 1e-4,
+            "positions: {worst_p} m off at most allowed 1e-4"
+        );
+        assert!(
+            worst_n <= 1e-4,
+            "normals: {worst_n} off at most allowed 1e-4"
+        );
+        assert!(worst_p > 0.0, "the arm was posed (joint 1 turned)");
+    }
+
+    /// The same rigid arm as a plain item and as a skinned item at identity draws the same
+    /// picture byte for byte (the forward pass, and the shadow maps it shades from): weights
+    /// that are exact in unorm16 pose a vertex to itself. With blended weights (rounded to
+    /// unorm16, so a vertex moves by some 1e-5 m) the pictures are the same but for a silhouette
+    /// or shadow-edge sample that moved: at most two pixels, each where an edge lies.
+    #[test]
+    fn an_identity_palette_draws_the_unskinned_picture() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let picture = |skinned: bool, rigid: bool| -> (Renderer, ItemId, Vec<u8>) {
+            let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+            look_at_arm(&mut r);
+            let material = r.add_material(&Material::default());
+            let arm = arm(rigid, 20);
+            let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+            let at = Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0));
+            let item = if skinned {
+                r.add_skinned_item(mesh, material, &[at])
+                    .expect("skinned item")
+            } else {
+                r.add_item(mesh, material, &[at])
+            };
+            let px = settled(
+                &mut r,
+                &device,
+                &queue,
+                &format!(
+                    "identity-{}{}",
+                    if skinned { "skinned" } else { "plain" },
+                    if rigid { "" } else { "-blend" }
+                ),
+            );
+            (r, item, px)
+        };
+        let (mut plain, plain_item, a) = picture(false, true);
+        let (_, _, b) = picture(true, true);
+        assert_same_picture(&a, &b, "byte for byte");
+        // The arm and its shadow are in the picture: without the item it is another one.
+        plain.remove_item(plain_item);
+        let empty = settled(&mut plain, &device, &queue, "identity-empty");
+        assert_other_picture(&a, &empty, "the arm was drawn");
+        // Blended weights: the same picture but for a sample an edge moved across.
+        let (_, _, c) = picture(false, false);
+        let (_, _, d) = picture(true, false);
+        let moved = c
+            .chunks(4)
+            .zip(d.chunks(4))
+            .filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 1))
+            .count();
+        assert!(moved <= 2, "{moved} pixels differ by more than one step");
+    }
+
+    /// A palette is a move: the item's bounds take in every posed vertex, the near cascade
+    /// (whose map holds the arm) is made stale, the cached far cascade is left alone (no
+    /// `far_dirty`, not drawn again), a frame that poses nothing marks nothing, and an arm far
+    /// enough to shade from the far cascade, posed every frame, never has that map drawn again
+    /// (where the same arm as a plain item, moved every frame, has it drawn every frame).
+    #[test]
+    fn a_palette_moves_the_bounds_and_the_near_shadow_not_the_far_cache() {
+        let (device, queue, mut r, item, arm) = arm_scene(false);
+        let at = Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0));
+        for _ in 0..3 {
+            frame(&device, &queue, &mut r);
+        }
+        assert!(r.far_cache.is_some(), "MEDIUM caches its far cascade");
+        let rest = item_of(&r, item).bounds.expect("bounds");
+        assert!(rest.1.y < 1.2, "at rest the arm is a tube: {rest:?}");
+        // Joint 1 swings up by a quarter turn: the far half of the arm points up, to y = 2.
+        let posed = swing(90.0);
+        r.set_instance_palette(item, 0, &posed).expect("palette");
+        r.update_moved();
+        let bounds = item_of(&r, item).bounds.expect("bounds");
+        assert!(
+            (bounds.1.y - 2.0).abs() < 1e-4,
+            "the raised half is in the bounds: {bounds:?}"
+        );
+        for v in skinned_positions(&arm.mesh(), &posed) {
+            let w = at.transform_point3(v);
+            assert!(inside(w, bounds, 1e-5), "{w} outside {bounds:?}");
+        }
+        let stale = stale_after(&mut r);
+        assert!(stale[0], "the near cascade is made stale: {stale:?}");
+        assert!(!stale[1], "the cached far cascade is not: {stale:?}");
+        assert!(
+            r.far_dirty.is_none(),
+            "and nothing of it is kept for a later view"
+        );
+        // The frame draws the stale near map only; a frame that poses nothing marks nothing,
+        // and the same palette again is no move.
+        let far_draws = r.far_draws;
+        let invalidations = r.shadow_invalidations;
+        frame(&device, &queue, &mut r);
+        assert_eq!(far_draws, r.far_draws, "only the near map was drawn again");
+        assert_eq!(invalidations, r.shadow_invalidations, "no cache dropped");
+        assert!(stale_after(&mut r).iter().all(|s| !s), "nothing posed");
+        r.set_instance_palette(item, 0, &posed).expect("palette");
+        assert!(
+            stale_after(&mut r).iter().all(|s| !s),
+            "the same palette again is no move"
+        );
+        // An arm far enough for its shadow to be sampled from the cached far cascade (40 m:
+        // the near cascade reaches 21 m), posed every frame.
+        let material = r.add_material(&Material::default());
+        let far_mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        let far = r
+            .add_skinned_item(
+                far_mesh,
+                material,
+                &[Mat4::from_translation(Vec3::new(0.0, 1.0, 40.0))],
+            )
+            .expect("skinned item");
+        for _ in 0..3 {
+            frame(&device, &queue, &mut r);
+        }
+        let far_draws = r.far_draws;
+        let invalidations = r.shadow_invalidations;
+        for k in 0..12 {
+            r.set_instance_palette(item, 0, &swing(10.0 * k as f32))
+                .expect("palette");
+            r.set_instance_palette(far, 0, &swing(30.0 * k as f32))
+                .expect("palette");
+            frame(&device, &queue, &mut r);
+        }
+        assert_eq!(
+            far_draws, r.far_draws,
+            "the near arm never reached the far map"
+        );
+        assert_eq!(invalidations, r.shadow_invalidations, "no cache dropped");
+        // The same far arm as a plain item, moved every frame: the far map follows it.
+        let mut plain = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        look_at_arm(&mut plain);
+        let mesh = plain.add_mesh(&arm.mesh()).expect("mesh");
+        let far_item = plain.add_item(
+            mesh,
+            material,
+            &[Mat4::from_translation(Vec3::new(0.0, 1.0, 40.0))],
+        );
+        for _ in 0..3 {
+            frame(&device, &queue, &mut plain);
+        }
+        let far_draws = plain.far_draws;
+        for k in 0..6 {
+            plain.set_instance(
+                far_item,
+                0,
+                Mat4::from_translation(Vec3::new(0.0, 1.0, 40.0 + 0.1 * k as f32)),
+            );
+            frame(&device, &queue, &mut plain);
+        }
+        assert!(
+            plain.far_draws > far_draws,
+            "a plain far mover has the far map drawn again ({} then {})",
+            far_draws,
+            plain.far_draws
+        );
+        eprintln!(
+            "MEDIUM splits: {:?} (a skinned item casts in cascade 0 only, to {:.1} m)",
+            r.cascades().splits,
+            r.cascades().splits[0]
+        );
+    }
+
+    /// Chains of 74 joints (GameCraft's humanoid) and of 256 pose on the GPU, the last link
+    /// with the rest; a palette of the wrong size is an error, and 257 joints a clear one.
+    #[test]
+    fn chains_of_74_and_256_joints_pose_and_257_is_an_error() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        for joints in [74u16, 256] {
+            let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+            r.resize(64, 36);
+            r.set_quality(Quality::MEDIUM);
+            r.set_ground(Some(Ground::default()));
+            let (view, proj, eye) = demo::camera(
+                Vec3::new(1.0, 1.2, 5.0),
+                Vec3::new(1.0, 1.2, 0.0),
+                64.0 / 36.0,
+            );
+            r.set_camera(view, proj, eye);
+            let material = r.add_material(&Material::default());
+            let chain = chain(joints);
+            let mesh = r.add_mesh(&chain.mesh()).expect("mesh");
+            let item = r
+                .add_skinned_item(mesh, material, &[Mat4::IDENTITY])
+                .expect("skinned item");
+            r.set_instance_palette(item, 0, &chain.rest())
+                .expect("rest");
+            let rest = settled(&mut r, &device, &queue, "chain-rest");
+            r.set_instance_palette(item, 0, &curl(joints, 5.0))
+                .expect("curl");
+            frame(&device, &queue, &mut r);
+            let curled = snap(&mut r, &device, &queue, "chain-curled");
+            assert_other_picture(
+                &rest,
+                &curled,
+                "{joints} joints: the last link follows its joint",
+            );
+            let short = vec![Mat4::IDENTITY; joints as usize - 1];
+            assert!(r.set_instance_palette(item, 0, &short).is_err());
+            assert!(r.set_instance_palette(item, 1, &chain.rest()).is_err());
+        }
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let error = r.add_mesh(&chain(257).mesh()).unwrap_err();
+        assert!(error.contains("257"), "{error}");
+        // A mesh without a skin makes no skinned item.
+        let mut box_mesh = demo::MeshData::default();
+        box_mesh.add_box(Vec3::ZERO, Vec3::ONE);
+        let mesh = r.add_mesh(&box_mesh.mesh()).expect("mesh");
+        let material = r.add_material(&Material::default());
+        assert!(
+            r.add_skinned_item(mesh, material, &[Mat4::IDENTITY])
+                .is_err()
+        );
+        assert_eq!(r.item_count(), 0, "and no item was left behind");
+    }
+
+    /// Two instances of one skinned mesh with different palettes draw differently, and when
+    /// `set_instances` gives them in another order each keeps its own palette.
+    #[test]
+    fn instances_keep_their_palette_through_a_sort() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r.resize(64, 36);
+        r.set_quality(Quality::MEDIUM);
+        r.set_ground(Some(Ground::default()));
+        r.set_sun(&Sun::from_angles(200.0, 45.0));
+        let (view, proj, eye) = demo::camera(
+            Vec3::new(1.5, 1.7, -2.0),
+            Vec3::new(1.5, 0.6, 2.0),
+            64.0 / 36.0,
+        );
+        r.set_camera(view, proj, eye);
+        let material = r.add_material(&Material::default());
+        let arm = arm(true, 20);
+        let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        let (a, b) = (
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0)),
+            Mat4::from_translation(Vec3::new(1.0, 1.0, 2.0)),
+        );
+        // One ground cell: the order of the list.
+        let item = r
+            .add_skinned_item(mesh, material, &[a, b])
+            .expect("skinned item");
+        assert_eq!(Renderer::instance_order(&[a, b]), vec![0, 1]);
+        let rest = settled(&mut r, &device, &queue, "sort-rest");
+        let again = settled(&mut r, &device, &queue, "sort-again");
+        assert_same_picture(&rest, &again, "a still scene is the same picture");
+        // The second arm's far half points up.
+        r.set_instance_palette(item, 1, &swing(90.0))
+            .expect("palette");
+        let b_up = settled(&mut r, &device, &queue, "sort-b-up");
+        assert_other_picture(&rest, &b_up, "the second arm was posed");
+        // Given the other way round: the same cell keeps the list's order, so the posed one
+        // is instance 0 now, and the picture is the same.
+        r.set_instances(item, &[b, a]);
+        assert_eq!(Renderer::instance_order(&[b, a]), vec![0, 1]);
+        let sorted = settled(&mut r, &device, &queue, "sort-sorted");
+        assert_same_picture(&b_up, &sorted, "each instance kept its palette");
+        // Instance 1 is now the arm at rest: posing it raises the other half.
+        r.set_instance_palette(item, 1, &swing(90.0))
+            .expect("palette");
+        let both_up = settled(&mut r, &device, &queue, "sort-both-up");
+        assert_other_picture(&sorted, &both_up, "the other arm was posed");
+        // And instance 0 back at rest leaves the first arm up.
+        r.set_instance_palette(item, 0, &[Mat4::IDENTITY; 2])
+            .expect("palette");
+        let a_up = settled(&mut r, &device, &queue, "sort-a-up");
+        assert_other_picture(&a_up, &both_up, "the first arm is up too");
+        assert_other_picture(&a_up, &sorted, "the first arm was posed");
+    }
+
+    /// A removed skinned item's palette range is given out again; another number of instances
+    /// gets another range; a pool that is full grows, and what the items had stays.
+    #[test]
+    fn palette_ranges_are_reused_and_a_full_pool_grows_by_copy() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        look_at_arm(&mut r);
+        let material = r.add_material(&Material::default());
+        let arm = arm(false, 8);
+        let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 2.0));
+        let a = r
+            .add_skinned_item(mesh, material, &[at(0.0), at(1.0)])
+            .expect("skinned item");
+        assert_eq!(r.palettes.ranges.used(), 4, "two instances of two joints");
+        let capacity = r.palettes.ranges.capacity();
+        r.remove_item(a);
+        assert_eq!(r.palettes.ranges.used(), 0, "freed with the item");
+        let b = r
+            .add_skinned_item(mesh, material, &[at(0.0), at(1.0)])
+            .expect("skinned item");
+        assert_eq!(r.palettes.ranges.used(), 4, "the range again");
+        assert_eq!(r.palettes.ranges.capacity(), capacity, "without growth");
+        // Another number of instances: handed out again, at identity.
+        r.set_instances(b, &[at(0.0), at(1.0), at(2.0)]);
+        assert_eq!(r.palettes.ranges.used(), 6);
+        assert!(r.take_palette_error().is_none());
+        r.set_instances(b, &[at(0.0), at(1.0)]);
+        assert_eq!(r.palettes.ranges.used(), 4);
+        // Pose one, then ask for more palettes than the pool holds: it grows, and the pose
+        // survives (in the pool the picture draws from).
+        r.set_instance_palette(b, 1, &swing(90.0)).expect("palette");
+        let before = settled(&mut r, &device, &queue, "pool-before");
+        let held = r.palettes.ranges.capacity();
+        let far: Vec<Mat4> = (0..held / 2 + 2)
+            .map(|i| Mat4::from_translation(Vec3::new(0.0, 0.0, -100.0 - i as f32)))
+            .collect();
+        assert!(
+            !r.palettes.ranges.fits(far.len() as u32 * 2),
+            "more than the pool holds"
+        );
+        let c = r
+            .add_skinned_item(mesh, material, &far)
+            .expect("skinned item");
+        assert!(r.palettes.ranges.capacity() > held, "the pool grew");
+        assert!(r.take_palette_error().is_none());
+        let after = settled(&mut r, &device, &queue, "pool-after");
+        assert_same_picture(
+            &before,
+            &after,
+            "the posed arm kept its palette through the growth",
+        );
+        assert_eq!(
+            item_of(&r, b).palette.as_ref().expect("skinned").of(1),
+            &swing(90.0)[..]
+        );
+        r.remove_item(c);
+        r.remove_item(b);
+        assert_eq!(r.palettes.ranges.used(), 0);
+    }
+
+    /// A mesh's skin is checked, its weights normalised to 1 exactly in unorm16, its joints'
+    /// boxes made, and a replaced mesh's items follow its new skin: another joint count gets
+    /// new palettes (at identity), no skin makes them plain items.
+    #[test]
+    fn skin_data_is_checked_and_a_replaced_mesh_is_followed() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let tube = arm(false, 4);
+        let packed = pack_mesh(&tube.mesh()).expect("packs");
+        let skin = packed.skin.expect("skin");
+        assert_eq!(skin.joints, 2);
+        assert_eq!(
+            skin.stream.len(),
+            tube.positions.len() * batch::SKIN_BYTES as usize
+        );
+        for (i, given) in tube.weights.iter().enumerate() {
+            let at = i * 16;
+            let u16s = |at: usize| -> Vec<u16> {
+                (0..4)
+                    .map(|k| {
+                        u16::from_le_bytes([skin.stream[at + 2 * k], skin.stream[at + 2 * k + 1]])
+                    })
+                    .collect()
+            };
+            assert_eq!(u16s(at), [0, 1, 0, 0], "vertex {i}'s joints");
+            let weights = u16s(at + 8);
+            assert_eq!(
+                weights.iter().map(|w| u32::from(*w)).sum::<u32>(),
+                65535,
+                "vertex {i}'s weights sum to 1"
+            );
+            for k in 0..4 {
+                assert!(
+                    (unorm(weights[k]) - given[k]).abs() < 1.0 / 65535.0,
+                    "vertex {i}, weight {k}"
+                );
+            }
+        }
+        // The rings at 0, 0.5, 1, 1.5, 2 m: joint 0's box takes the vertices up to 1 m, where
+        // the blend starts (the ring at 0.8 m is not one), joint 1's those from 1 m on.
+        let (b0, b1) = (skin.boxes[0].unwrap(), skin.boxes[1].unwrap());
+        assert!((b0.1.x - 1.0).abs() < 1e-6, "{b0:?}");
+        assert!(
+            (b1.0.x - 1.0).abs() < 1e-6 && (b1.1.x - 2.0).abs() < 1e-6,
+            "{b1:?}"
+        );
+        assert!((b0.0.y + 0.1).abs() < 1e-6 && (b0.1.y - 0.1).abs() < 1e-6);
+        // A vertex whose weights are all 0 is moved by joint 0 alone.
+        let mut zero = arm(false, 1);
+        zero.weights[3] = [0.0; 4];
+        let stream = &pack_mesh(&zero.mesh())
+            .expect("packs")
+            .skin
+            .expect("skin")
+            .stream;
+        assert_eq!(
+            &stream[3 * 16..3 * 16 + 16],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0]
+        );
+        // Wrong data is an error, and nothing is made.
+        let mut bad = arm(false, 1);
+        bad.weights[2] = [-0.1, 1.1, 0.0, 0.0];
+        assert!(
+            pack_mesh(&bad.mesh())
+                .err()
+                .expect("an error")
+                .contains("negative")
+        );
+        bad.weights[2] = [f32::NAN, 1.0, 0.0, 0.0];
+        assert!(
+            pack_mesh(&bad.mesh())
+                .err()
+                .expect("an error")
+                .contains("not finite")
+        );
+        bad = arm(false, 1);
+        bad.joints[5] = [2, 0, 0, 0];
+        assert!(
+            pack_mesh(&bad.mesh())
+                .err()
+                .expect("an error")
+                .contains("joint 2")
+        );
+        bad.palette = 0;
+        assert!(
+            pack_mesh(&bad.mesh())
+                .err()
+                .expect("an error")
+                .contains("palette")
+        );
+        bad.palette = 257;
+        assert!(
+            pack_mesh(&bad.mesh())
+                .err()
+                .expect("an error")
+                .contains("257")
+        );
+        bad = arm(false, 1);
+        bad.joints.pop();
+        assert!(
+            pack_mesh(&bad.mesh())
+                .err()
+                .expect("an error")
+                .contains("skin joints")
+        );
+        let wind = [[0.0; 2]; 24];
+        assert!(
+            pack_mesh(&Mesh {
+                wind: Some(&wind),
+                ..arm(false, 1).mesh()
+            })
+            .err()
+            .expect("an error")
+            .contains("no wind")
+        );
+        // The weights' rounding: the largest takes the remainder.
+        let q = unorm_weights(&[0.2, 0.6, 0.2, 0.0]);
+        assert_eq!(q.iter().map(|w| u32::from(*w)).sum::<u32>(), 65535);
+        assert_eq!(q, [13107, 39321, 13107, 0]);
+        // A replaced mesh is followed.
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let material = r.add_material(&Material::default());
+        let mesh = r.add_mesh(&tube.mesh()).expect("mesh");
+        let item = r
+            .add_skinned_item(mesh, material, &[Mat4::IDENTITY])
+            .expect("skinned item");
+        r.set_instance_palette(item, 0, &swing(90.0))
+            .expect("palette");
+        // The same joint count: the pose stays.
+        r.replace_mesh(mesh, &arm(false, 8).mesh())
+            .expect("replace");
+        assert_eq!(
+            item_of(&r, item).palette.as_ref().expect("skinned").of(0),
+            &swing(90.0)[..]
+        );
+        assert_eq!(r.palettes.ranges.used(), 2);
+        // Another joint count: new palettes, at identity.
+        r.replace_mesh(mesh, &chain(3).mesh()).expect("replace");
+        let p = item_of(&r, item).palette.as_ref().expect("skinned");
+        assert_eq!(p.joints, 3);
+        assert_eq!(p.of(0), [Mat4::IDENTITY; 3]);
+        assert_eq!(r.palettes.ranges.used(), 3);
+        assert!(r.set_instance_palette(item, 0, &swing(90.0)).is_err());
+        r.set_instance_palette(item, 0, &[Mat4::IDENTITY; 3])
+            .expect("palette");
+        // A mesh without skin: a plain item, its range freed.
+        let mut box_mesh = demo::MeshData::default();
+        box_mesh.add_box(Vec3::ZERO, Vec3::ONE);
+        r.replace_mesh(mesh, &box_mesh.mesh()).expect("replace");
+        assert!(item_of(&r, item).palette.is_none(), "a plain item now");
+        assert_eq!(r.palettes.ranges.used(), 0);
+    }
+
+    /// Every posed vertex lies in the bounds made of its joints' boxes (`skinned_bounds`):
+    /// boxes and palettes at random, vertices weighted on one to three joints.
+    #[test]
+    fn posed_vertices_lie_within_the_bounds_of_their_joints_boxes() {
+        let mut seed = 7u32;
+        let mut unit = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for _ in 0..200 {
+            let joints = 12;
+            // Every joint's box takes the cube round the origin (as a joint's box takes every
+            // vertex with a weight on it), and stretches beyond it at random.
+            let core = Vec3::splat(0.3);
+            let boxes: Vec<Option<Bounds>> = (0..joints)
+                .map(|_| {
+                    let e = Vec3::new(0.3 + 0.4 * unit(), 0.3 + 0.4 * unit(), 0.3 + 0.4 * unit());
+                    Some((-e, e))
+                })
+                .collect();
+            let palette: Vec<Mat4> = (0..joints)
+                .map(|_| {
+                    Mat4::from_rotation_z(unit() * 6.0)
+                        * Mat4::from_translation(Vec3::new(
+                            unit() - 0.5,
+                            unit() - 0.5,
+                            unit() - 0.5,
+                        ))
+                })
+                .collect();
+            let b = skinned_bounds(&palette, &boxes);
+            for _ in 0..200 {
+                // A vertex in one joint's box, weighted on it and up to two neighbours.
+                let j = (unit() * joints as f32) as usize % joints;
+                // A vertex of the cube, where every box holds it.
+                let v = -core + 2.0 * core * Vec3::new(unit(), unit(), unit());
+                let mut joints_of = [j, j, j, j];
+                let mut weights = [0.0f32; 4];
+                let count = 1 + (unit() * 2.99) as usize;
+                let mut sum = 0.0;
+                for k in 0..count {
+                    joints_of[k] = (j + k) % joints;
+                    weights[k] = unit();
+                    sum += weights[k];
+                }
+                let posed: Vec3 = (0..4)
+                    .map(|k| palette[joints_of[k]].transform_point3(v) * (weights[k] / sum))
+                    .sum();
+                assert!(inside(posed, b, 1e-6), "{posed} outside {b:?}");
+            }
+        }
+    }
+
+    /// Where skinned items cast: every cascade but the cached far one
+    /// (`docs/decisions.md`). With the default camera and shadow distance (80 m) the near
+    /// cascade of MEDIUM and LOW reaches 21.4 m, so a skinned item casts up to there; HIGH and
+    /// ULTRA have two more, to 24 m.
+    #[test]
+    fn skinned_items_cast_up_to_the_last_uncached_cascade() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r.resize(64, 36);
+        let (view, proj, eye) = demo::camera(
+            Vec3::new(0.8, 1.7, -1.5),
+            Vec3::new(1.0, 0.5, 2.0),
+            64.0 / 36.0,
+        );
+        r.set_camera(view, proj, eye);
+        r.set_quality(Quality::MEDIUM);
+        let medium = r.cascades();
+        assert_eq!(medium.count, 2);
+        assert!(
+            (medium.splits[0] - 21.44).abs() < 0.01,
+            "{:?}",
+            medium.splits
+        );
+        r.set_quality(Quality::HIGH);
+        let high = r.cascades();
+        assert_eq!(high.count, 4);
+        assert!((high.splits[2] - 24.0).abs() < 0.01, "{:?}", high.splits);
+        assert!(
+            medium.margin > 0.0 && high.margin > 0.0,
+            "the last cascade is cached in both"
+        );
+    }
+
+    /// No skinned item is an impostor's, and the impostor bake takes no skinned mesh.
+    #[test]
+    fn a_skinned_item_has_no_impostor() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let material = r.add_material(&Material::default());
+        let mut box_mesh = demo::MeshData::default();
+        box_mesh.add_box(Vec3::ZERO, Vec3::ONE);
+        let plain = r.add_mesh(&box_mesh.mesh()).expect("mesh");
+        let impostor = r
+            .bake_impostor(&[(plain, material)], None, 4)
+            .expect("impostor");
+        let arm = arm(true, 4);
+        let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        let item = r
+            .add_skinned_item(mesh, material, &[Mat4::IDENTITY])
+            .expect("skinned item");
+        assert!(
+            r.set_item_impostor(item, impostor, 10.0)
+                .unwrap_err()
+                .contains("skinned")
+        );
+        assert!(
+            r.bake_impostor(&[(mesh, material)], None, 4)
+                .unwrap_err()
+                .contains("skinned")
+        );
+        // A skinned mesh in a plain item draws as it is (the bind pose), without error.
+        r.add_item(mesh, material, &[Mat4::IDENTITY]);
+        assert_eq!(r.item_count(), 2);
+    }
 }
