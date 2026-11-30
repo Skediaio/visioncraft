@@ -851,7 +851,8 @@ async fn load(
             let glb = crate::load_stats::time("GLB parse", || gltf_load::parse(&bytes))?;
             let mut images = Vec::new();
             // Each picture compresses as what its material uses it for: colour BC1 (BC3 with
-            // alpha), normal map BC5, occlusion-roughness-metallic BC1. One used two ways stays.
+            // alpha), normal map BC5, occlusion-roughness-metallic BC1, a glTF occlusion texture
+            // of its own BC4 (its red channel). One used two ways stays.
             let mut role: HashMap<usize, Option<(BcKind, ColorSpace)>> = HashMap::new();
             for m in &glb.materials {
                 let uses = [
@@ -859,6 +860,8 @@ async fn load(
                     m.normal_image
                         .map(|i| (i, BcKind::Normal, ColorSpace::Linear)),
                     m.orm_image.map(|i| (i, BcKind::Rgb, ColorSpace::Linear)),
+                    m.occlusion_image
+                        .map(|i| (i, BcKind::Gray, ColorSpace::Linear)),
                 ];
                 for (i, kind, space) in uses.into_iter().flatten() {
                     let e = role.entry(i).or_insert(Some((kind, space)));
