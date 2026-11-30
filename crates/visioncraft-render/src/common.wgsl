@@ -332,18 +332,19 @@ const PI: f32 = 3.14159265;
 const SKY_DEPTH: f32 = 1e9; // linear depth written where nothing was drawn
 
 // The camera's depth buffer's value at its far plane, where nothing was drawn: lib.rs
-// `FAR_DEPTH`, which clears the buffer to it (a unit test keeps the two equal). The helpers
-// below are the buffer's reads and writes through it, so the one constant turns the depth
-// test round (with lib.rs `NEARER` and `NEARER_OR_EQUAL`) and nothing else changes.
-// Standard Z: 1.0, the near plane at 0, about 2^-24 x distance^2 / near of resolution.
-// Reversed-Z: 0.0, the near plane at 1, about 2^-24 x distance at any near plane.
-// `g.proj`, `g.view_proj` and `g.inv_view_proj` are the camera's in that direction (lib.rs
-// `write_globals` flips the host's standard projection); the shadow maps, the snow cover map
+// `FAR_DEPTH`, which clears the buffer to it (a unit test keeps the two equal). The buffer is
+// reversed-Z (0.0: the near plane at 1, cleared to 0), so a 32-bit float keeps its precision
+// along the whole range and tells surfaces apart by about 2^-24 x their distance at any near
+// plane. At 1.0, with lib.rs's `NEARER` and `NEARER_OR_EQUAL` back to `Less` and `LessEqual`,
+// it is the standard buffer (the near plane at 0, about 2^-24 x distance^2 / near): the
+// helpers below read and write the buffer through this one constant, and nothing else changes.
+// `g.proj`, `g.view_proj` and `g.inv_view_proj` are the camera's as the GPU has them (lib.rs
+// `write_globals` reverses the host's standard projection); the shadow maps, the snow cover map
 // and the impostor bakes are standard Z always (lib.rs `SHADOW_CLEAR`). The `select`s below
 // are `select(f, t, cond)`: `t` when `cond` is true (the standard buffer's reading), `f`
 // otherwise (the reversed one's). Both ways round they compile and validate; only the pictures
 // tell (with them swapped the sea's far clamp hid it nearer than a kilometre).
-const FAR_DEPTH: f32 = 1.0;
+const FAR_DEPTH: f32 = 0.0;
 
 // A depth `gap` short of the far plane: what the endless ground and the sea's far rings
 // write (scene.wgsl `GROUND_GAP`, sea.wgsl `SEA_GAP`).
