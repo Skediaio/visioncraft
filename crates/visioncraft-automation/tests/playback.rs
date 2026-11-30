@@ -1401,8 +1401,9 @@ fn a_skinned_model_plays_its_clip_and_its_joints_are_posed_by_name() {
         "{tip_world:?}"
     );
     // The bar's far end follows the joint: through the skin (the tip's palette is its global
-    // times its inverse bind, in the bar's frame 1 m up) the far corner (2, 0, 0) of the bar
-    // ends up 1 m above the ground in the world, pointing up from the seam.
+    // times its inverse bind, in model space, where the base stands 1 m up) the far corner
+    // (2, 0, 0) of the bar ends up at (1, 2, 0), pointing up from the seam; the placement lowers
+    // it 1 m, to 1 m above the ground in the world.
     let bind = [
         m([0.0; 3], [0.0, 0.0, 0.0, 1.0]),
         m([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
@@ -1417,10 +1418,11 @@ fn a_skinned_model_plays_its_clip_and_its_joints_are_posed_by_name() {
         &[1.0, 0.0, 0.0, 0.0],
         [2.0, 0.0, 0.0],
     );
-    let far = at(
-        &keyframes::mul(&placement, &m([0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0])),
-        far,
+    assert!(
+        (far[0] - 1.0).abs() < 1e-4 && (far[1] - 2.0).abs() < 1e-4 && far[2].abs() < 1e-4,
+        "in model space: {far:?}"
     );
+    let far = at(&placement, far);
     assert!(
         (far[0] - 1.0).abs() < 1e-4 && (far[1] - 1.0).abs() < 1e-4 && far[2].abs() < 1e-4,
         "{far:?}"
@@ -1675,7 +1677,7 @@ fn the_docs_list_the_commands() {
         (
             "query.part_pose",
             vec!["object", "t", "space"],
-            "{object, t, space, plants: [{plant, asset, placement, posed, clips, parts: [[16 numbers, column-major], ...]}]}",
+            "{object, t, space, plants: [{plant, asset, placement, posed, clips, parts: [[16 numbers, column-major], ...], names: [string]}]}",
         ),
         (
             "effect.flash",
