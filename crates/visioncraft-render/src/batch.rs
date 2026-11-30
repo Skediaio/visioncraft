@@ -10,9 +10,11 @@
 //! draw per kind of thing instead of a draw per item (each draw is a few calls into the
 //! browser's WebGPU).
 //!
-//! The static meshes' vertices and indices lie in one vertex buffer and one index buffer too
-//! ([`MeshRanges`]): a mesh holds ranges of both, and a draw names its index range and its base
-//! vertex, so a pass binds the two buffers once instead of per mesh.
+//! The static meshes' vertices and indices lie in shared arenas, a vertex buffer and an index
+//! buffer each ([`MeshRanges`]): a mesh holds ranges of both in one arena, and a draw names its
+//! index range and its base vertex, so a pass binds an arena's buffers once instead of per mesh.
+//! An arena doubles by copy while it is small ([`ARENA_COPY_LIMIT`]); past that a full arena
+//! stays as it is and a new one starts beside it, so nothing large is ever copied.
 //!
 //! A batch spans items with several materials (the same texture set): the gather gives each
 //! copied instance its material's row and the batch's mesh in the spare components of its
@@ -72,6 +74,14 @@ impl Ranges {
         n == 0
             || self.end.saturating_add(n) <= self.capacity
             || self.free.iter().any(|r| r.len() >= n as usize)
+    }
+
+    /// The most `alloc` could hand out in one piece: the largest free range, or the room at
+    /// the end.
+    pub fn room(&self) -> u32 {
+        self.capacity
+            .saturating_sub(self.end)
+            .max(self.free.iter().map(|r| r.len() as u32).max().unwrap_or(0))
     }
 
     /// The elements handed out so far from the start (the high-water mark).
@@ -151,6 +161,29 @@ pub struct Placement {
 /// Vertices, and indices, an arena is given at least when it first grows (so a scene of many
 /// small meshes does not regrow its buffers at every one).
 const ARENA_FLOOR: u32 = 1 << 16;
+
+/// The vertex capacity up to which an arena grows by copy ([`MeshRanges::growth`]): 2 Mi
+/// vertices, 88 MiB of vertex data at 44 bytes each, as much again for the indices and the layer
+/// weights. Up to here a doubling copies what a small world holds. Beyond it the full arena stays
+/// as it is and a new one starts beside it, because every further doubling would copy hundreds
+/// of MiB in one go (GameCraft's town: up to 1.4 GB, twice, in its first scene).
+pub const ARENA_COPY_LIMIT: u32 = 1 << 21;
+
+/// The most arenas one reserve ([`MeshRanges::reserve`]) starts: 65 536 of the device's largest
+/// buffer is more than any device holds, and a request past it (a host's overflow) would
+/// otherwise be divided for a long time before the first buffer fails to be made.
+pub const RESERVE_ARENAS_MAX: u64 = 1 << 16;
+
+/// How room is made for a mesh that fits in no arena ([`MeshRanges::growth`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Growth {
+    /// The last arena gets this capacity (vertices, indices): its larger buffers are made and
+    /// what it holds is copied to them ([`MeshArena::grow`]), so its meshes keep their place.
+    Copy((u32, u32)),
+    /// A new arena starts with this capacity (vertices, indices). Nothing is copied and no mesh
+    /// moves.
+    New((u32, u32)),
+}
 
 /// The ranges of every arena: its vertex ranges and its index ranges. A mesh takes a range of
 /// both in the same arena.
@@ -235,6 +268,14 @@ impl MeshRanges {
         ))
     }
 
+    /// Arena `i`'s capacities, as its buffers were made with them ([`Self::set_capacity`]).
+    pub fn capacity(&self, i: usize) -> (u32, u32) {
+        self.arenas
+            .get(i)
+            .map(|(v, ix)| (v.capacity(), ix.capacity()))
+            .unwrap_or_default()
+    }
+
     /// Arena `i`'s buffers were made with these capacities.
     pub fn set_capacity(&mut self, i: usize, vertices: u32, indices: u32) {
         let Some((v, ix)) = self.arenas.get_mut(i) else {
@@ -242,6 +283,83 @@ impl MeshRanges {
         };
         v.set_capacity(vertices);
         ix.set_capacity(indices);
+    }
+
+    /// What makes room for a mesh of `vertices` vertices and `indices` indices that fits in no
+    /// arena, `max` the vertex and the index cap (the device's largest buffer). The last arena
+    /// grows by copy while the capacity it would grow to ([`Ranges::grown`]) stays within
+    /// [`ARENA_COPY_LIMIT`] vertices and the caps ([`Growth::Copy`]); past that it stays as it is
+    /// and a new arena starts beside it ([`Growth::New`]) with the larger of the mesh's own need
+    /// and the last one's capacity, the caps as always: nothing is copied and no mesh moves. The
+    /// first arena starts at [`ARENA_FLOOR`] or the mesh's need. `Err` when the mesh alone is
+    /// past the caps.
+    pub fn growth(
+        &self,
+        vertices: u32,
+        indices: u32,
+        [max_v, max_i]: [u32; 2],
+    ) -> Result<Growth, String> {
+        if vertices > max_v || indices > max_i {
+            return Err(format!(
+                "a mesh of {vertices} vertices and {indices} indices is larger than the device's largest buffer"
+            ));
+        }
+        let Some((last_v, last_i)) = self.arenas.last() else {
+            return Ok(Growth::New((
+                vertices.max(ARENA_FLOOR).min(max_v),
+                indices.max(ARENA_FLOOR).min(max_i),
+            )));
+        };
+        match self.grow(self.arenas.len() - 1, vertices, indices, [max_v, max_i]) {
+            Some(capacity) if capacity.0 <= ARENA_COPY_LIMIT => Ok(Growth::Copy(capacity)),
+            _ => Ok(Growth::New((
+                vertices.max(last_v.capacity()).max(ARENA_FLOOR).min(max_v),
+                indices.max(last_i.capacity()).max(ARENA_FLOOR).min(max_i),
+            ))),
+        }
+    }
+
+    /// The most the last arena could hand out in one piece, in vertices and in indices
+    /// (`Ranges::room`); `None` without an arena.
+    pub fn free_room(&self) -> Option<(u32, u32)> {
+        self.arenas.last().map(|(v, ix)| (v.room(), ix.room()))
+    }
+
+    /// Arenas for a hint of `vertices` vertices and `indices` indices more
+    /// (`Renderer::reserve_meshes`), the caps as `u64`: their indices, in order (none when the
+    /// last arena's free room covers the request in both). Sized to the request, each at the
+    /// caps at most: a request beyond them is split evenly over as many arenas as they need, up
+    /// to [`RESERVE_ARENAS_MAX`] a call (what is past them finds room as any mesh does). Their
+    /// capacities are set here; nothing is copied.
+    pub fn reserve(
+        &mut self,
+        vertices: u64,
+        indices: u64,
+        [max_v, max_i]: [u64; 2],
+    ) -> Range<usize> {
+        let first = self.arenas.len();
+        if self
+            .free_room()
+            .is_some_and(|(v, ix)| u64::from(v) >= vertices && u64::from(ix) >= indices)
+        {
+            return first..first;
+        }
+        let count = vertices
+            .div_ceil(max_v)
+            .max(indices.div_ceil(max_i))
+            .min(RESERVE_ARENAS_MAX);
+        let (mut v, mut ix) = (vertices, indices);
+        for left in (1..=count).rev() {
+            let capacity = (
+                v.div_ceil(left).min(max_v) as u32,
+                ix.div_ceil(left).min(max_i) as u32,
+            );
+            let i = self.push();
+            self.set_capacity(i, capacity.0, capacity.1);
+            v -= u64::from(capacity.0);
+            ix -= u64::from(capacity.1);
+        }
+        first..self.arenas.len()
     }
 }
 
@@ -252,6 +370,22 @@ pub const WEIGHT_BYTES: u64 = 8;
 pub const SKIN_BYTES: u64 = 16;
 /// Bytes of one joint matrix of a palette ([`PalettePool`]).
 pub const JOINT_BYTES: u64 = 64;
+
+// What the arena growths (`MeshArena::grow`) copied on this thread so far: all of it, and the
+// part by growths that ended past `ARENA_COPY_LIMIT`. Tests and the bench read what a scene's
+// uploads copied. Per thread, as the tests run in parallel.
+#[cfg(test)]
+thread_local! {
+    static COPIED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Bytes the arena growths ([`MeshArena::grow`]) copied on this thread so far: all of it, and
+/// the part of growths that ended with more vertices than [`ARENA_COPY_LIMIT`] (none, as
+/// [`MeshRanges::growth`] grows by copy only within the limit).
+#[cfg(test)]
+pub fn copied_bytes() -> (u64, u64) {
+    COPIED.with(|c| c.get())
+}
 
 /// One vertex buffer and one index buffer for many meshes: an arena of [`MeshRanges`], with a
 /// buffer of layer weights for the terrain chunks among them, and one of skin data for the
@@ -314,6 +448,16 @@ impl MeshArena {
         })
     }
 
+    /// The bytes of the buffers the arena holds: vertices, indices, layer weights, and its
+    /// skin stream when it has one.
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.vertices.size()
+            + self.indices.size()
+            + self.weights.size()
+            + self.skin.as_ref().map_or(0, |s| s.size())
+    }
+
     /// The joints and weights of the vertices `first..` of the arena get `bytes`
     /// ([`SKIN_BYTES`] each).
     pub fn write_skin(&self, queue: &wgpu::Queue, first: u32, bytes: &[u8]) {
@@ -325,37 +469,71 @@ impl MeshArena {
     }
 
     /// Larger buffers (for `capacity` vertices and indices); what the old ones hold is copied to
-    /// the start of the new ones, so every range keeps its place. Recorded in `encoder`: submit
-    /// it before a frame uses the arena.
+    /// the start of the new ones, so every range keeps its place. The vertex, weight and skin
+    /// buffers are made again only when the vertex capacity changes: an arena that outgrows its
+    /// index room alone keeps them (the vertex and weight buffers are four fifths of what a
+    /// growth would copy, at every index doubling). Recorded in `encoder`: submit it before a
+    /// frame uses the arena.
     pub fn grow(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         capacity: (u32, u32),
     ) {
-        let mut grown = MeshArena::new(device, capacity, self.stride);
-        // The skin stream comes along at the new capacity when the arena has one (made when its
-        // first skinned mesh was placed): the swap below hands the old one to `grown`, and the
-        // copy after it fills the new one.
-        if self.skin.is_some() {
-            grown.ensure_skin(device);
-        }
-        std::mem::swap(&mut grown.vertices, &mut self.vertices);
-        std::mem::swap(&mut grown.indices, &mut self.indices);
-        std::mem::swap(&mut grown.weights, &mut self.weights);
-        std::mem::swap(&mut grown.skin, &mut self.skin);
-        encoder.copy_buffer_to_buffer(&grown.vertices, 0, &self.vertices, 0, grown.vertices.size());
-        encoder.copy_buffer_to_buffer(&grown.indices, 0, &self.indices, 0, grown.indices.size());
-        encoder.copy_buffer_to_buffer(&grown.weights, 0, &self.weights, 0, grown.weights.size());
-        match (&grown.skin, &self.skin) {
-            (Some(from), Some(to)) => {
-                encoder.copy_buffer_to_buffer(from, 0, to, 0, from.size());
+        let mut copied = 0u64;
+        let mut count = |bytes: u64| {
+            copied += bytes;
+            bytes
+        };
+        let mut indices = arena_buffer(
+            device,
+            "index arena",
+            u64::from(capacity.1) * 4,
+            wgpu::BufferUsages::INDEX,
+        );
+        encoder.copy_buffer_to_buffer(&self.indices, 0, &indices, 0, count(self.indices.size()));
+        std::mem::swap(&mut indices, &mut self.indices);
+        drop(indices);
+        if capacity.0 != self.capacity.0 {
+            let mut grown = MeshArena::new(device, (capacity.0, 0), self.stride);
+            encoder.copy_buffer_to_buffer(
+                &self.vertices,
+                0,
+                &grown.vertices,
+                0,
+                count(self.vertices.size()),
+            );
+            encoder.copy_buffer_to_buffer(
+                &self.weights,
+                0,
+                &grown.weights,
+                0,
+                count(self.weights.size()),
+            );
+            std::mem::swap(&mut grown.vertices, &mut self.vertices);
+            std::mem::swap(&mut grown.weights, &mut self.weights);
+            // The skin stream comes along at the new capacity when the arena has one (made when
+            // its first skinned mesh was placed).
+            if let Some(old) = self.skin.take() {
+                let stream = grown.ensure_skin(device);
+                let size = old.size();
+                encoder.copy_buffer_to_buffer(&old, 0, stream, 0, count(size));
+                std::mem::swap(&mut self.skin, &mut grown.skin);
             }
-            (None, None) => {}
-            // A skinned draw binds the stream of whatever arena holds the mesh: a grown arena
-            // without one would refuse the draw (`record`), or worse.
-            _ => unreachable!("the skin stream comes along, or the arena never had one"),
         }
+        // What this growth copied (tests read what a scene's uploads copied, `copied_bytes`).
+        #[cfg(test)]
+        COPIED.with(|c| {
+            let (all, past) = c.get();
+            c.set((
+                all + copied,
+                past + if capacity.0 > ARENA_COPY_LIMIT {
+                    copied
+                } else {
+                    0
+                },
+            ))
+        });
         self.capacity = capacity;
     }
 
@@ -1044,6 +1222,193 @@ mod tests {
             "twice"
         );
         assert_eq!(m.grow(0, 1 << 20, 10, big), None, "past the cap");
+    }
+
+    /// An arena grows by copy while the capacity it would grow to stays within `ARENA_COPY_LIMIT`
+    /// (the whole old buffers are copied then); past it the full arena stays and a new one starts
+    /// beside it with the larger of the mesh's need and the last one's capacity, so nothing moves
+    /// and no arena is larger than the limit unless one mesh is. Full at a cap, a new arena
+    /// starts as before. (Before: the one arena doubled past the limit.)
+    #[test]
+    fn an_arena_grows_by_copy_only_while_it_is_small() {
+        let max = [1u32 << 26, 1 << 26];
+        let mut m = MeshRanges::default();
+        // No arena yet: the first starts at the floor, or the mesh's need.
+        assert_eq!(
+            m.growth(1000, 1500, max),
+            Ok(Growth::New((ARENA_FLOOR, ARENA_FLOOR)))
+        );
+        assert_eq!(
+            m.growth(1 << 22, 100, max),
+            Ok(Growth::New((1 << 22, ARENA_FLOOR)))
+        );
+        m.push();
+        m.set_capacity(0, ARENA_FLOOR, ARENA_FLOOR);
+        let a = m.alloc(ARENA_FLOOR, ARENA_FLOOR).unwrap();
+        // Within the limit: the last arena grows by copy, as before.
+        assert_eq!(
+            m.growth(10, 12, max),
+            Ok(Growth::Copy((2 * ARENA_FLOOR, 2 * ARENA_FLOOR)))
+        );
+        m.set_capacity(0, 2 * ARENA_FLOOR, 2 * ARENA_FLOOR);
+        // An arena of half the limit, full: the doubling to the limit is still a copy.
+        let half = ARENA_COPY_LIMIT / 2;
+        m.set_capacity(0, half, half);
+        let full = m.alloc(half - ARENA_FLOOR, half - ARENA_FLOOR).unwrap();
+        assert_eq!(
+            m.growth(1, 1, max),
+            Ok(Growth::Copy((ARENA_COPY_LIMIT, ARENA_COPY_LIMIT)))
+        );
+        m.set_capacity(0, ARENA_COPY_LIMIT, ARENA_COPY_LIMIT);
+        let rest = m.alloc(half, half).unwrap();
+        assert_eq!((rest.vertices.first, rest.indices.first), (half, half));
+        assert!(m.alloc(1, 1).is_none(), "full at the limit");
+        // Past the limit: a new arena with the last one's capacity, for a small mesh or a larger
+        // one; the first stays as it is.
+        assert_eq!(
+            m.growth(1, 1, max),
+            Ok(Growth::New((ARENA_COPY_LIMIT, ARENA_COPY_LIMIT)))
+        );
+        assert_eq!(
+            m.growth(half, half / 2, max),
+            Ok(Growth::New((ARENA_COPY_LIMIT, ARENA_COPY_LIMIT))),
+            "the last one's capacity, not twice it"
+        );
+        assert_eq!(m.capacity(0), (ARENA_COPY_LIMIT, ARENA_COPY_LIMIT));
+        m.push();
+        m.set_capacity(1, ARENA_COPY_LIMIT, ARENA_COPY_LIMIT);
+        let b = m.alloc(half, half).unwrap();
+        assert_eq!(b.arena, 1, "the second arena's room");
+        assert_eq!(
+            (a.vertices.first, full.vertices.first),
+            (0, ARENA_FLOOR),
+            "nothing moved"
+        );
+        // The second one full too: a third of the same size.
+        let c = m.alloc(half, half).unwrap();
+        assert_eq!(c.arena, 1);
+        assert!(m.alloc(1, 1).is_none(), "full at the limit");
+        assert_eq!(
+            m.growth(1, 1, max),
+            Ok(Growth::New((ARENA_COPY_LIMIT, ARENA_COPY_LIMIT)))
+        );
+        assert_eq!(m.len(), 2, "growth says, it does not make");
+    }
+
+    /// A mesh larger than the limit gets one arena that fits it, and the arenas after it take
+    /// its capacity; a mesh past the caps is refused; an arena full at a cap is left for a new
+    /// one, and only the index side may need the growth.
+    #[test]
+    fn a_mesh_larger_than_the_limit_gets_one_arena_and_the_caps_hold() {
+        let max = [1u32 << 26, 1 << 26];
+        let big = 3 * ARENA_COPY_LIMIT;
+        let mut m = MeshRanges::default();
+        assert_eq!(m.growth(big, big / 2, max), Ok(Growth::New((big, big / 2))));
+        m.push();
+        m.set_capacity(0, big, big / 2);
+        let p = m.alloc(big, big / 2).unwrap();
+        assert_eq!(p.arena, 0, "one arena that fits it");
+        // A small mesh after it: a new arena of its capacity, nothing copied.
+        assert_eq!(m.growth(10, 10, max), Ok(Growth::New((big, big / 2))));
+        // A mesh past the caps: refused, and nothing starts.
+        assert!(m.growth(1 << 27, 1, max).is_err());
+        assert!(m.growth(1, 1 << 27, max).is_err());
+        assert_eq!(m.len(), 1);
+        // The caps: a doubling to the cap is a copy; full at the cap, a new arena of the caps.
+        let cap = [ARENA_COPY_LIMIT, ARENA_COPY_LIMIT / 2];
+        let mut m = MeshRanges::default();
+        m.push();
+        m.set_capacity(0, cap[0] / 2, cap[1] / 2);
+        m.alloc(cap[0] / 2, cap[1] / 2).unwrap();
+        assert_eq!(m.growth(1, 1, cap), Ok(Growth::Copy((cap[0], cap[1]))));
+        m.set_capacity(0, cap[0], cap[1]);
+        m.alloc(cap[0] / 2, cap[1] / 2).unwrap();
+        assert!(m.alloc(1, 1).is_none());
+        assert_eq!(m.growth(1, 1, cap), Ok(Growth::New((cap[0], cap[1]))));
+        assert_eq!(
+            m.growth(cap[0] + 1, 1, cap),
+            Err(format!(
+                "a mesh of {} vertices and 1 indices is larger than the device's largest buffer",
+                cap[0] + 1
+            ))
+        );
+        // The vertices fit, the indices do not: the index side grows (by copy, within the limit),
+        // the vertex capacity stays.
+        let mut m = MeshRanges::default();
+        m.push();
+        m.set_capacity(0, ARENA_FLOOR, ARENA_FLOOR);
+        m.alloc(1000, ARENA_FLOOR).unwrap();
+        assert_eq!(
+            m.growth(1000, 10, max),
+            Ok(Growth::Copy((ARENA_FLOOR, 2 * ARENA_FLOOR)))
+        );
+    }
+
+    /// A reserve starts arenas sized to the request, at the caps each (a request beyond them is
+    /// split evenly over as many as they need), and none when the last arena's free room covers
+    /// it in both: a second call counts the room the first one made, and what is handed out or
+    /// freed counts against it.
+    #[test]
+    fn a_reserve_starts_arenas_sized_to_the_request_once() {
+        let max = [1u64 << 26, 1 << 26];
+        let mut m = MeshRanges::default();
+        assert_eq!(m.reserve(0, 0, max), 0..0, "nothing asked of nothing");
+        assert_eq!(m.free_room(), None);
+        assert_eq!(m.reserve(3 << 20, 6 << 20, max), 0..1);
+        assert_eq!(m.capacity(0), (3 << 20, 6 << 20));
+        assert_eq!(m.free_room(), Some((3 << 20, 6 << 20)));
+        assert_eq!(m.reserve(3 << 20, 6 << 20, max), 1..1, "the room is there");
+        assert_eq!(m.reserve(1 << 20, 2 << 20, max), 1..1, "or more than asked");
+        assert_eq!(
+            m.reserve(3 << 20, (6 << 20) + 1, max),
+            1..2,
+            "short of indices"
+        );
+        assert_eq!(m.capacity(1), (3 << 20, (6 << 20) + 1));
+        assert_eq!(m.len(), 2);
+        // What is handed out counts against the room; a freed range is room, not more than the
+        // tail.
+        let mut m = MeshRanges::default();
+        m.push();
+        m.set_capacity(0, 1000, 2000);
+        let a = m.alloc(400, 600).unwrap();
+        let _b = m.alloc(100, 700).unwrap();
+        assert_eq!(m.free_room(), Some((500, 700)));
+        m.release(&a);
+        assert_eq!(m.free_room(), Some((500, 700)));
+        assert_eq!(m.reserve(500, 700, max), 1..1, "the room covers it exactly");
+        assert_eq!(m.reserve(501, 700, max), 1..2, "short of vertices");
+        assert_eq!(m.capacity(1), (501, 700));
+        assert_eq!(
+            m.reserve(501, 701, max),
+            2..3,
+            "the new arena is short of indices"
+        );
+        assert_eq!(m.capacity(2), (501, 701));
+        // Beyond the caps: as many arenas as they need, the request split evenly.
+        let caps = [4000u64, 4000];
+        assert_eq!(m.reserve(10_000, 6000, caps), 3..6);
+        assert_eq!(
+            (3..6).map(|i| m.capacity(i)).collect::<Vec<_>>(),
+            vec![(3334, 2000), (3333, 2000), (3333, 2000)]
+        );
+        assert_eq!(m.reserve(4000, 4000, caps), 6..7, "a cap exactly: one");
+        assert_eq!(m.capacity(6), (4000, 4000));
+        assert_eq!(m.reserve(8000, 4000, caps), 7..9, "two");
+        // An absurd request (a host's overflow): bounded, the rest left to the growth.
+        let arenas = m.reserve(u64::MAX, 0, caps);
+        assert_eq!(arenas.len() as u64, RESERVE_ARENAS_MAX);
+        assert_eq!(
+            arenas
+                .clone()
+                .map(|i| u64::from(m.capacity(i).0))
+                .sum::<u64>(),
+            RESERVE_ARENAS_MAX * caps[0]
+        );
+        // The reserved arenas hand out like any other: a free range of an earlier one first.
+        let p = m.alloc(3334, 2000).unwrap();
+        assert_eq!(p.arena, 3);
+        assert_eq!(m.alloc(1, 1).unwrap().arena, 0);
     }
 
     /// Replacing meshes thousands of times (the new range first, then the old one freed) leaves
