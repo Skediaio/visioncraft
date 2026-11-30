@@ -882,6 +882,19 @@ where
     }
 }
 
+/// How a primitive of a skinned mesh is bound ([`bind`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binding {
+    /// Per vertex: its four joints, indices into the skin's joints.
+    pub joints: Vec<[u16; 4]>,
+    /// Per vertex: their weights.
+    pub weights: Vec<[f32; 4]>,
+    /// The most influences (a weight above 0) a vertex has in the file.
+    pub most: usize,
+    /// Whether any vertex had more than four, and keeps its four largest, renormalised.
+    pub cut: bool,
+}
+
 /// How a primitive of a skinned mesh is bound: per vertex its four joints and weights, the most
 /// influences (a weight above 0) a vertex has in the file, and whether any was cut. A vertex
 /// with more than four keeps its four largest influences, renormalised. A primitive without
@@ -895,7 +908,7 @@ fn bind<'a, 's, F>(
     data: F,
     warnings: &mut Vec<String>,
     what: &str,
-) -> Result<(Vec<[u16; 4]>, Vec<[f32; 4]>, usize, bool), String>
+) -> Result<Binding, String>
 where
     F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
 {
@@ -904,12 +917,12 @@ where
         warnings.push(format!(
             "{what}: a primitive without JOINTS_0 and WEIGHTS_0 is bound to joint 0 alone, as glTF defaults it"
         ));
-        return Ok((
-            vec![[0; 4]; vertices],
-            vec![[1.0, 0.0, 0.0, 0.0]; vertices],
-            1,
-            false,
-        ));
+        return Ok(Binding {
+            joints: vec![[0; 4]; vertices],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; vertices],
+            most: 1,
+            cut: false,
+        });
     }
     // JOINTS_0 with WEIGHTS_0, JOINTS_1 with WEIGHTS_1, ...: complete sets only.
     let mut sets = Vec::new();
@@ -977,7 +990,12 @@ where
         out_joints.push(j);
         out_weights.push(w);
     }
-    Ok((out_joints, out_weights, most, cut))
+    Ok(Binding {
+        joints: out_joints,
+        weights: out_weights,
+        most,
+        cut,
+    })
 }
 
 /// A skin as a warning names it: by its name, or by its index alone without one.
@@ -1209,16 +1227,16 @@ pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
             }
             let material = p.material().index().unwrap_or(default_material);
             if let Some(si) = skin {
-                let (joints, weights, most, was_cut) = bind(
+                let bound = bind(
                     &p,
                     pos.len(),
                     skins[si].joints.len(),
-                    data.clone(),
+                    data,
                     &mut animation_warnings,
                     &named(node.clone()),
                 )?;
-                skins[si].influences_max = skins[si].influences_max.max(most);
-                cut[si] |= was_cut;
+                skins[si].influences_max = skins[si].influences_max.max(bound.most);
+                cut[si] |= bound.cut;
                 let entry = match skins[si].meshes.iter().position(|m| m.node == node.index()) {
                     Some(i) => i,
                     None => {
@@ -1256,8 +1274,8 @@ pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
                     normals,
                     uvs,
                     indices,
-                    joints,
-                    weights,
+                    joints: bound.joints,
+                    weights: bound.weights,
                 });
                 continue;
             }
