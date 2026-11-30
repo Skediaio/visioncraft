@@ -276,8 +276,7 @@ fn fs_aerial(in: Out) -> @location(0) vec4<f32> {
     let slice = f32(texel.x / 32);
     let uv = (vec2<f32>(f32(texel.x % 32), f32(texel.y)) + 0.5) / AERIAL_SLICES;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let p = g.inv_view_proj * vec4<f32>(ndc, 0.5, 1.0);
-    let dir = normalize(p.xyz / p.w - g.camera.xyz);
+    let dir = normalize(ndc_ray(ndc));
     let s = (slice + 0.5) / AERIAL_SLICES;
     let t_max = g.aerial.y * s * s;
     let sun = g.sun_dir.xyz;

@@ -409,6 +409,21 @@ fn linear_depth_of(d: f32) -> f32 {
     return -(g.proj[3][2] - d * g.proj[3][3]) / (d * g.proj[2][3] - g.proj[2][2]);
 }
 
+// The direction through a point of the screen (NDC x and y): from the projection itself
+// (`view_position`'s x and y at view depth 1, so also for an off-axis or sheared one), turned
+// into world space. Unnormalised: its view-space z is -1. An orthographic camera has no eye
+// ray: from the eye to the point at mid-depth, as before. Not from a point reconstructed at
+// one depth, which sat 2 x near from the eye: far from the origin an f32 position there had
+// lost the direction, and the sky moved with the near plane.
+fn ndc_ray(ndc: vec2<f32>) -> vec3<f32> {
+    if is_ortho() {
+        let p = g.inv_view_proj * vec4<f32>(ndc, 0.5, 1.0);
+        return p.xyz / p.w - g.camera.xyz;
+    }
+    let v = vec3<f32>((ndc.x + g.proj[2][0]) / g.proj[0][0], (ndc.y + g.proj[2][1]) / g.proj[1][1], -1.0);
+    return transpose(mat3x3<f32>(g.view[0].xyz, g.view[1].xyz, g.view[2].xyz)) * v;
+}
+
 // View-space position -> pixel (top-left origin).
 fn view_to_pixel(p: vec3<f32>) -> vec2<f32> {
     let c = g.proj * vec4<f32>(p, 1.0);

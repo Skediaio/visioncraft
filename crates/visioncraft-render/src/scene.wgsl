@@ -2316,8 +2316,7 @@ fn fs_ground(in_raw: Varying) -> @location(0) vec4<f32> {
     // The horizon colour in this pixel's own view direction (from the
     // pixel, not the interpolated position: see below).
     let ndc = vec2<f32>(in.clip.x * g.viewport.z * 2.0 - 1.0, 1.0 - in.clip.y * g.viewport.w * 2.0);
-    let p = g.inv_view_proj * vec4<f32>(ndc, 0.5, 1.0);
-    let ray = p.xyz / p.w - g.camera.xyz;
+    let ray = ndc_ray(ndc);
     let hazed = veiled() && !is_ortho();
     if hazed {
         // The eye's horizon plus a hill's own: its top shows over the curve from further.
