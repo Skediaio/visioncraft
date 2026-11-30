@@ -3701,8 +3701,8 @@ impl Renderer {
     /// A hint that `vertices` vertices and `indices` indices more are coming (`add_mesh`,
     /// `add_terrain_chunk`). When the last arena's free room is short of either, arenas start
     /// for the request, sized to it (each at the device's largest buffer: a larger request is
-    /// split evenly over as many as it needs), and nothing is copied: the meshes to come find
-    /// room, so no growth copies what is already there. A request the free room covers starts
+    /// split evenly over as many as it needs, 65 536 at the very most), and nothing is copied:
+    /// the meshes to come find room, so no growth copies what is already there. A request the free room covers starts
     /// none, so a second call counts the room the first one made: a host that knows its scene's
     /// size (GameCraft's project open) calls it once, before the uploads; VisionCraft's own
     /// scenes need not. Room nobody takes stays allocated: an over-estimate costs its whole
