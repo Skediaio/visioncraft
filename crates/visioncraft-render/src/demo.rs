@@ -5,8 +5,8 @@
 use glam::{Mat4, Quat, Vec2, Vec3};
 
 use crate::{
-    AlphaMode, ColorSpace, Ground, Light, LightKind, LineVertex, Material, MaterialId, Mesh,
-    MeshId, Projection, Renderer, Sun, Surface, TextureDesc, TextureId,
+    AlphaMode, ColorSpace, Ground, ItemId, Light, LightKind, LineVertex, Material, MaterialId,
+    Mesh, MeshId, Projection, Renderer, Sun, Surface, TextureDesc, TextureId,
 };
 
 /// An owned mesh under construction. Every box face and every sphere gets
@@ -1356,6 +1356,33 @@ pub fn budget_with(r: &mut Renderer, o: &BudgetOptions) -> (usize, usize) {
 /// windows and a flat roof, a paved terrace, a lawn, a pond, a hedge row
 /// and a few trees. Returns the garden lights (switch on for dusk).
 pub fn garden(r: &mut Renderer) -> Vec<Light> {
+    garden_scene(r).lights
+}
+
+/// What `garden` adds besides its plants and ground.
+#[derive(Clone, Debug)]
+pub struct Garden {
+    /// The garden lights (switch on for dusk).
+    pub lights: Vec<Light>,
+    /// The four lamp bulbs, one item, glowing whether or not their lights are
+    /// on: a night picture of one lamp switches them off (`Renderer::set_material`).
+    pub bulbs: ItemId,
+    /// The bulb's mesh: one lamp lit draws its own bulb with `bulb_glow`.
+    pub bulb_mesh: MeshId,
+}
+
+/// The material of a lit lamp's bulb: white, warm and emissive (4000 cd/m2).
+pub fn bulb_glow() -> Material {
+    Material {
+        base_color: [1.0; 4],
+        emissive: WARM.to_array(),
+        emissive_strength: 4000.0,
+        ..Default::default()
+    }
+}
+
+/// `garden`, with what it added (the bulbs too).
+pub fn garden_scene(r: &mut Renderer) -> Garden {
     // Lawn with the pond basin, offset to the south-east of the house.
     let pond_at = Vec3::new(5.5, 0.0, 8.0);
     let mut terrain = MeshData::default();
@@ -1625,19 +1652,14 @@ pub fn garden(r: &mut Renderer) -> Vec<Light> {
     let mut bulb = MeshData::default();
     bulb.add_sphere(Vec3::ZERO, 0.07, 12, 6);
     let bulb = add(r, &bulb);
-    let glow = r.add_material(&Material {
-        base_color: [1.0; 4],
-        emissive: WARM.to_array(),
-        emissive_strength: 4000.0,
-        ..Default::default()
-    });
+    let glow = r.add_material(&bulb_glow());
     let lamps = [
         Vec3::new(-3.7, 2.4, z1 + 0.12),
         Vec3::new(3.7, 2.4, z1 + 0.12),
         pond_at + Vec3::new(-4.6, 1.0, -2.0),
         Vec3::new(-1.5, 0.9, z1 + 2.0),
     ];
-    r.add_item(bulb, glow, &lamps.map(Mat4::from_translation));
+    let bulbs = r.add_item(bulb, glow, &lamps.map(Mat4::from_translation));
     let mut post = MeshData::default();
     post.add_box(Vec3::new(-0.04, 0.0, -0.04), Vec3::new(0.04, 0.93, 0.04));
     let post = add(r, &post);
@@ -1654,7 +1676,7 @@ pub fn garden(r: &mut Renderer) -> Vec<Light> {
         intensity: lm,
         range_m: range,
     };
-    vec![
+    let lights = vec![
         point(lamps[0] + Vec3::Z * 0.1, 700.0, 10.0),
         point(lamps[1] + Vec3::Z * 0.1, 700.0, 10.0),
         point(lamps[2], 500.0, 8.0),
@@ -1670,7 +1692,12 @@ pub fn garden(r: &mut Renderer) -> Vec<Light> {
             intensity: 2000.0,
             range_m: 12.0,
         },
-    ]
+    ];
+    Garden {
+        lights,
+        bulbs,
+        bulb_mesh: bulb,
+    }
 }
 
 pub fn garden_camera(aspect: f32) -> Camera {

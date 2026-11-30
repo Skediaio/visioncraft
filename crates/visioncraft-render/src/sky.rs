@@ -19,12 +19,14 @@ pub const TURBIDITY: f32 = 2.5;
 /// so the disc reads at laptop resolutions.
 pub const SUN_DISC_RADIUS: f32 = 0.5 * std::f32::consts::PI / 180.0;
 
-/// Night sky radiance (cd/m2, linear Rec.709), present day and night as a
-/// floor under the daylight model: a clear, moonlit night sky is of the
-/// order of 0.01-0.05 cd/m2 (moonlit ground ~0.1 lux). Absolute, not
+/// Night sky radiance (cd/m2, linear Rec.709): the ambient floor under the
+/// daylight model, present day and night. A clear, moonlit night sky is of
+/// the order of 0.01-0.05 cd/m2 (moonlit ground ~0.1 lux). Absolute, not
 /// display-relative: at a daylight exposure it vanishes, and a night view
 /// needs a night exposure (see `Renderer::set_exposure`), there is no auto
-/// exposure.
+/// exposure. It is the one floor the renderer puts under a dark scene: 0.057
+/// lux on open ground, a quarter of a full moon. A host that wants a real
+/// night scales it with `Renderer::set_ambient_floor` (0: none).
 pub const NIGHT: Vec3 = Vec3::new(0.012, 0.018, 0.04);
 
 /// Directional sun light.
