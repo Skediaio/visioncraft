@@ -334,6 +334,12 @@ impl MeshArena {
         capacity: (u32, u32),
     ) {
         let mut grown = MeshArena::new(device, capacity, self.stride);
+        // The skin stream comes along at the new capacity when the arena has one (made when its
+        // first skinned mesh was placed): the swap below hands the old one to `grown`, and the
+        // copy after it fills the new one.
+        if self.skin.is_some() {
+            grown.ensure_skin(device);
+        }
         std::mem::swap(&mut grown.vertices, &mut self.vertices);
         std::mem::swap(&mut grown.indices, &mut self.indices);
         std::mem::swap(&mut grown.weights, &mut self.weights);
@@ -341,14 +347,14 @@ impl MeshArena {
         encoder.copy_buffer_to_buffer(&grown.vertices, 0, &self.vertices, 0, grown.vertices.size());
         encoder.copy_buffer_to_buffer(&grown.indices, 0, &self.indices, 0, grown.indices.size());
         encoder.copy_buffer_to_buffer(&grown.weights, 0, &self.weights, 0, grown.weights.size());
-        if let Some(skin) = &grown.skin {
-            encoder.copy_buffer_to_buffer(
-                skin,
-                0,
-                self.skin.as_ref().expect("swapped"),
-                0,
-                skin.size(),
-            );
+        match (&grown.skin, &self.skin) {
+            (Some(from), Some(to)) => {
+                encoder.copy_buffer_to_buffer(from, 0, to, 0, from.size());
+            }
+            (None, None) => {}
+            // A skinned draw binds the stream of whatever arena holds the mesh: a grown arena
+            // without one would refuse the draw (`record`), or worse.
+            _ => unreachable!("the skin stream comes along, or the arena never had one"),
         }
         self.capacity = capacity;
     }
