@@ -275,7 +275,7 @@ pub fn host_docs() -> Vec<CommandDoc> {
         host_doc(
             "query.clips",
             "Animations",
-            "The animation clips of a model that moves in parts (glTF node animation): each clip's name, how long it lasts in seconds and how many channels it has. `model` is a catalogue asset id, or `user:<id>` for an imported object (`object.list`); a model that stands still answers an empty list. `warnings` says what was left out of the file's animations and why (a malformed channel; an animation that moves nothing here). A catalogue asset's clips are those of its first level of detail, which also poses every level of the asset; `warnings` then has a line for each other level whose file is at hand and differs from the first: a node the first level has no bone for (that part is drawn at rest), a clip that is missing there or lasts another length (the first level's plays). The moving parts of a level are matched to the first level's bones by node name without a trailing `_LOD<n>`; by node index only where a name is missing or appears twice in a level (which the warning says). The model's file has to be at hand: an imported object's always is, a library model's once it is loaded (in a window) or from the library folder (`visioncraft-cli`, `--assets`).",
+            "The animation clips of a model that moves in parts (glTF node animation, or a skin whose joints the clips move): each clip's name, how long it lasts in seconds and how many channels it has. `model` is a catalogue asset id, or `user:<id>` for an imported object (`object.list`); a model that stands still answers an empty list. `skin` tells of a model with a skin (glTF 2.0, Skins: its meshes posed on the GPU by their joints): how many joints the palette has and the most influences a vertex has in the file (`null` for a model without; the first skin where a file has several, which `warnings` says). `warnings` says what was left out or cut and why (a malformed channel; an animation that moves nothing here; more than four influences a vertex, cut to the four largest; a primitive on a skinned node without skin attributes, bound to its first joint). A catalogue asset's clips are those of its first level of detail, which also poses every level of the asset; `warnings` then has a line for each other level whose file is at hand and differs from the first: a node the first level has no bone for (that part is drawn at rest), a clip that is missing there or lasts another length (the first level's plays). The moving parts and joints of a level are matched to the first level's bones by node name without a trailing `_LOD<n>`; by node index only where a name is missing or appears twice in a level (which the warning says). The model's file has to be at hand: an imported object's always is, a library model's once it is loaded (in a window) or from the library folder (`visioncraft-cli`, `--assets`).",
             vec![p(
                 "model",
                 "string",
@@ -285,7 +285,7 @@ pub fn host_docs() -> Vec<CommandDoc> {
                 &[],
                 "A catalogue asset id, or `user:<id>` for an imported object",
             )],
-            "{clips: [{name, duration_s, channels}], warnings: [string]}",
+            "{clips: [{name, duration_s, channels}], warnings: [string], skin: {joints, influences_max} | null}",
             json!({"model": "user:uo1"}),
             false,
         ),
@@ -366,7 +366,7 @@ pub fn host_docs() -> Vec<CommandDoc> {
         host_doc(
             "query.part_pose",
             "Part Pose",
-            "For each object `object` names (a planting `g4`, or one of its objects `g4#12`) among the plants the window draws, the matrix of every moving part of its model at clock time `t` (the session's clock now): the clips playing on it composed as they are drawn (the one started later wins where they share a property), a part at rest without any. In `space` `world` (the default) as the window draws it: the plant's `placement` (scale, then Y rotation, then translation, grown for the years shown; an imported object is raised to its lowest point, as the window draws it) times the part's matrix in model space; in `model` that matrix on its own. Column-major, 16 numbers, as the renderer takes a matrix. A plant the building rule, the sea or a hidden layer leaves out is not reached: naming it is an error that says why. The model's file has to be at hand, as for `query.clips`.",
+            "For each object `object` names (a planting `g4`, or one of its objects `g4#12`) among the plants the window draws, the matrix of every moving part of its model at clock time `t` (the session's clock now): the clips playing on it composed as they are drawn (the one started later wins where they share a property), a part at rest without any. For a model with a skin the parts are its joints (and any node a clip moves): `names` gives the node name of each, in the order of `parts`, so a joint is found by name. In `space` `world` (the default) as the window draws it: the plant's `placement` (scale, then Y rotation, then translation, grown for the years shown; an imported object is raised to its lowest point, as the window draws it) times the part's matrix in model space; in `model` that matrix on its own. Column-major, 16 numbers, as the renderer takes a matrix. A plant the building rule, the sea or a hidden layer leaves out is not reached: naming it is an error that says why. The model's file has to be at hand, as for `query.clips`.",
             vec![
                 p(
                     "object",
@@ -396,7 +396,7 @@ pub fn host_docs() -> Vec<CommandDoc> {
                     "`world`: as the window draws it, the plant's `placement` times the part's matrix in model space; `model`: the part's matrix on its own",
                 ),
             ],
-            "{object, t, space, plants: [{plant, asset, placement, posed, clips, parts: [[16 numbers, column-major], ...]}]}",
+            "{object, t, space, plants: [{plant, asset, placement, posed, clips, parts: [[16 numbers, column-major], ...], names: [string]}]}",
             json!({"object": "g4", "t": 12.75}),
             false,
         ),
@@ -2211,15 +2211,18 @@ fn file_save(host: &mut dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({"path": target.display().to_string(), "bytes": bytes.len()}))
 }
 
-/// `query.clips`'s answer: per clip its name, its length in seconds and its channel count, and
-/// what was left out of the file's animations and why.
+/// `query.clips`'s answer: per clip its name, its length in seconds and its channel count,
+/// what was left out of the file's animations and why, and the model's skin.
 fn clips_json(animation: &visioncraft_core::Animation) -> Value {
     let clips: Vec<Value> = animation
         .clips
         .iter()
         .map(|c| json!({"name": c.name, "duration_s": c.duration, "channels": c.channels.len()}))
         .collect();
-    json!({ "clips": clips, "warnings": animation.warnings })
+    let skin = animation
+        .skin
+        .map(|s| json!({"joints": s.joints, "influences_max": s.influences_max}));
+    json!({ "clips": clips, "warnings": animation.warnings, "skin": skin })
 }
 
 fn catalog_search(host: &mut dyn Host, params: &Value) -> Result<Value, String> {

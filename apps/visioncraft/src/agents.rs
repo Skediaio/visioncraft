@@ -1065,7 +1065,7 @@ mod tests {
             &json!({"model": "vc-bollard"}),
         )
         .unwrap_or_else(|e| panic!("query.clips: {e}"));
-        assert_eq!(r, json!({"clips": [], "warnings": []}));
+        assert_eq!(r, json!({"clips": [], "warnings": [], "skin": null}));
     }
 
     /// A catalogue asset's levels in a window (a browser has no file to read them again from):
