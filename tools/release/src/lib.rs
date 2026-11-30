@@ -1,5 +1,10 @@
-//! The notes of a release: the Conventional Commits since the previous release tag, and the
-//! git tags the workspace pins. Text only, so the tests need no repository; `main.rs` runs git.
+//! The release tool, run as `cargo xtask`: the notes of a release (the Conventional Commits
+//! since the previous release tag, the git tags the workspace pins and the files of the release;
+//! text only, so the tests need no repository, `main.rs` runs git), its AppImage
+//! ([`appimage`]: files and programs) and the icon of the AppImage ([`icon`]).
+
+pub mod appimage;
+pub mod icon;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -268,13 +273,15 @@ fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
 }
 
 const ASSET_LIBRARY: &str = "\
-The asset library is not in an archive. Build it from a source checkout with
-`tools/visioncraft-assets` (see \"Assets\" in the README); the desktop application takes it with
-`--assets <dir>`, and the web build loads it from `assets/` beside the page.";
+The asset library is not in an archive: too large, and rebuilt from its sources. Build it from
+a source checkout with `tools/visioncraft-assets` (see \"Assets\" in the README); the desktop
+application and the AppImage take it with `--assets <dir>`, and the web build loads it from
+`assets/` beside the page.";
 
 /// The notes as Markdown: breaking changes first, then features, fixes and performance; the
-/// other changes folded away; then the pins and how to get the asset library.
-pub fn notes(commits: &[Commit], previous: Option<&str>, pins: &[Pin]) -> String {
+/// other changes folded away; then the pins, the files of the release (named after `version`)
+/// and how to get the asset library.
+pub fn notes(commits: &[Commit], previous: Option<&str>, pins: &[Pin], version: &str) -> String {
     let mut text = match (previous, commits.is_empty()) {
         (None, _) => "Every change up to the first release.\n".to_owned(),
         (Some(previous), true) => format!("Nothing changed since `{previous}`.\n"),
@@ -328,10 +335,44 @@ pub fn notes(commits: &[Commit], previous: Option<&str>, pins: &[Pin]) -> String
             ));
         }
     }
+    text.push_str("\n### Files\n\n");
+    text.push_str(&files(version));
     text.push_str("\n### Asset library\n\n");
     text.push_str(ASSET_LIBRARY);
     text.push('\n');
     text
+}
+
+/// The files of the release, one bullet each: the three archives, the AppImage and the checksums,
+/// named after `version` and its tag `v<version>` (the workflow names them so).
+fn files(version: &str) -> String {
+    format!(
+        "- `visioncraft-desktop-{version}-x86_64-unknown-linux-gnu.tar.gz`: `visioncraft`, the \
+         desktop window, and `visioncraft-cli` for Linux x86_64, with the licence and the \
+         attribution.\n\
+         - `visioncraft-v{version}-x86_64.AppImage`: the same two programs as one file that \
+         needs no install; `--cli` runs the command line (\"The AppImage\" in `docs/releasing.md`).\n\
+         - `visioncraft-web-{version}-wasm32-unknown-unknown.tar.gz`: the browser build, on \
+         WebGPU.\n\
+         - `visioncraft-source-{version}-any.tar.gz`: the source, without the asset library.\n\
+         - `SHA256SUMS`: the checksums of these four files.\n"
+    )
+}
+
+/// The version of the workspace, `[workspace.package] version` of the root `Cargo.toml`: the
+/// archives of a release are named after it. `None` when the manifest has none.
+pub fn workspace_version(manifest: &str) -> Option<&str> {
+    let after_header = manifest
+        .lines()
+        .skip_while(|line| line.trim() != "[workspace.package]");
+    let table = after_header
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['));
+    let line = table.map(str::trim).find(|line| {
+        line.strip_prefix("version")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    })?;
+    line.split('"').nth(1)
 }
 
 #[cfg(test)]
@@ -465,7 +506,7 @@ mod tests {
             commit("fix: repair the plan camera", ""),
             commit("feat(cli)!: drop --bridge", ""),
         ];
-        let text = notes(&commits, Some("v0.1.0"), &[]);
+        let text = notes(&commits, Some("v0.1.0"), &[], "0.1.1");
         assert_eq!(
             headings(&text),
             vec![
@@ -474,6 +515,7 @@ mod tests {
                 "### Fixes",
                 "### Performance",
                 // The other changes are folded away below, not a heading of their own.
+                "### Files",
                 "### Asset library",
             ]
         );
@@ -493,12 +535,17 @@ mod tests {
     #[test]
     fn the_notes_name_the_previous_tag_or_the_first_release() {
         let commits = [commit("feat: one", "")];
-        assert!(notes(&commits, None, &[]).starts_with("Every change up to the first release.\n"));
-        assert!(notes(&[], Some("v0.1.0"), &[]).contains("Nothing changed since `v0.1.0`."));
-        // An empty section is left out.
+        assert!(
+            notes(&commits, None, &[], "0.1.1")
+                .starts_with("Every change up to the first release.\n")
+        );
+        assert!(
+            notes(&[], Some("v0.1.0"), &[], "0.1.1").contains("Nothing changed since `v0.1.0`.")
+        );
+        // An empty section is left out; the files and the asset library are always there.
         assert_eq!(
-            headings(&notes(&commits, None, &[])),
-            vec!["### Features", "### Asset library"]
+            headings(&notes(&commits, None, &[], "0.1.1")),
+            vec!["### Features", "### Files", "### Asset library"]
         );
     }
 
@@ -574,7 +621,7 @@ mod tests {
             url: "https://github.com/johancoppens/3dcraft".into(),
             refs: vec!["tag v0.1.3".into()],
         }];
-        let text = notes(&[commit("feat: one", "")], Some("v0.1.0"), &pins);
+        let text = notes(&[commit("feat: one", "")], Some("v0.1.0"), &pins, "0.1.1");
         assert!(
             text.contains(
                 "\n### Pins\n\n- 3dcraft: tag `v0.1.3` (https://github.com/johancoppens/3dcraft)\n"
@@ -586,8 +633,62 @@ mod tests {
     }
 
     #[test]
+    fn the_notes_list_the_files_of_the_release_by_name() {
+        let text = notes(&[commit("feat: one", "")], Some("v0.1.0"), &[], "0.1.1");
+        assert!(
+            text.contains(
+                "\n### Files\n\n- `visioncraft-desktop-0.1.1-x86_64-unknown-linux-gnu.tar.gz`: "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("- `visioncraft-v0.1.1-x86_64.AppImage`: "),
+            "{text}"
+        );
+        assert!(
+            text.contains("- `visioncraft-web-0.1.1-wasm32-unknown-unknown.tar.gz`: "),
+            "{text}"
+        );
+        assert!(
+            text.contains("- `visioncraft-source-0.1.1-any.tar.gz`: "),
+            "{text}"
+        );
+        assert!(text.contains("- `SHA256SUMS`: "), "{text}");
+        assert!(
+            text.contains("--cli"),
+            "the notes do not say how the CLI of the AppImage runs: {text}"
+        );
+        // Nothing changed: the files are still listed, and a pre-release's carry its label.
+        let text = notes(&[], Some("v0.1.0"), &[], "0.2.0-rc.1");
+        assert!(
+            text.contains("`visioncraft-v0.2.0-rc.1-x86_64.AppImage`"),
+            "{text}"
+        );
+        assert_eq!(headings(&text), vec!["### Files", "### Asset library"]);
+    }
+
+    #[test]
+    fn the_workspace_version_is_read_from_the_root_manifest() {
+        let manifest = "[workspace]\nresolver = \"3\"\n# [workspace.package] comes below, this is a comment\n\
+                     members = [\"crates/*\"]\n\n[workspace.package]\n\
+                     version = \"0.2.0-rc.1\" # the tag without its v\nedition = \"2024\"\n\n\
+                     [workspace.lints.rust]\nunsafe_code = \"forbid\"\n";
+        assert_eq!(workspace_version(manifest), Some("0.2.0-rc.1"));
+        assert_eq!(
+            workspace_version("[workspace.package]\nversion = \"0.1.1\"\n"),
+            Some("0.1.1")
+        );
+        // A package that inherits it has no version of its own.
+        assert_eq!(
+            workspace_version("[package]\nname = \"release\"\nversion.workspace = true\n"),
+            None
+        );
+        assert_eq!(workspace_version(""), None);
+    }
+
+    #[test]
     fn the_manifests_of_a_tree_skip_build_output_and_hidden_directories() {
-        let root = std::env::temp_dir().join(format!("release-notes-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("release-test-{}", std::process::id()));
         for dir in [
             "",
             "crates/core",
