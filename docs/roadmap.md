@@ -1,7 +1,34 @@
 # Roadmap
 
-What is planned, in rough order. Updated 2026-11-18. Items move up when they are picked up;
+What is planned, in rough order. Updated 2026-11-30. Items move up when they are picked up;
 nothing here is a promise of a date.
+
+## Releases and engine work
+
+- **v0.1.0** (released): the first tagged release, four assets with `SHA256SUMS`, built by the
+  release workflow (`workflow_dispatch` dry run first). It carries the frame-time work (shadow
+  cascades spread over frames, clouds and sky relit off the UI thread), terrain layers with
+  detail textures and 3dcraft v0.3.0 (format 78).
+- **v0.1.1** (in release): a terrain layer's detail tints only its own layer, and the frame's
+  instance gather stays inside the 128 MiB storage binding limit (needed by GameCraft and Salvo
+  for large scenes).
+- **A walking camera keeps the far shadow map** (verified, waiting for main): with a clip
+  playing near the eye and the camera walking, a lagging middle cascade is redrawn instead of the
+  far one, and planar reflections keep the middle cascades they sample fresh. At HIGH: 305 to 57
+  shadow draws a frame, the far map redrawn in 0 of 120 frames instead of 108; pictures
+  identical. Next: seal mirrored views too, so water in view does not redraw every middle map.
+- **GPU skinning for GameCraft** (next): linear-blend skinning of glTF skins (joints and
+  weights per vertex, a joint palette per instance) in every vertex stage, skinned items kept
+  out of the far shadow cache.
+- **Mesh arena reserve for GameCraft** (after skinning): the mesh arena starts at 2^16
+  vertices and doubles, copying everything it holds each time; on a large GameCraft scene (300k
+  entities, 300 roads of 8 km) that costs 2 to 2.8 s of the first scene. A caller-side reserve
+  (a capacity hint or `reserve(vertices)` before a batch of uploads) sizes it once.
+- **AppImage** (next): a Linux AppImage of the desktop app as a release asset, covered by
+  `SHA256SUMS`.
+- **Test memory** (checked): the lib tests' growth in one process is glibc's per-thread arenas,
+  not a leak; CI runs one process per test (nextest). A different allocator for long sessions is
+  open.
 
 ## In progress
 
