@@ -9,7 +9,11 @@
 //! `cargo run --release -p visioncraft-render --example shadowanim --`
 //! `--size 640x360` `--frames 120` `--presets medium,high` `--boxes 300` `--per-frame`
 //! (every measured frame's shadow draws and calls). `--walk`: the camera walks 4 m ahead and
-//! turns 30 degrees over a run (what a moving eye costs the far map).
+//! turns 30 degrees over a run (what a moving eye costs the far map). `--pond`: a pond before
+//! the camera, the near door's mirror image on it, with a planar pass where the quality has
+//! one (`Quality::water_planes`): the reflection's view reaches the shadow maps too
+//! (`Renderer::stale_moved`). Every run also prints, per cascade, in how many frames its map
+//! was drawn (`Renderer::shadow_cascades_drawn`); `--per-frame` says which per frame.
 //! Three runs per preset and snow setting: the door near the camera (4 m), far (153 m: outside
 //! the cached far cascade and the snow cover map), and a still scene (the door closed).
 
@@ -17,7 +21,7 @@ use std::collections::BTreeMap;
 
 use glam::{Mat4, Vec3};
 use visioncraft_render::demo::{self, MeshData};
-use visioncraft_render::{Ground, Material, Quality, Renderer, Sun};
+use visioncraft_render::{Ground, Material, Quality, Renderer, Sun, Surface};
 
 /// Where the door's hinge stands in the swinging runs (m).
 const NEAR: Vec3 = Vec3::new(1.2, 0.0, 4.0);
@@ -39,6 +43,7 @@ fn main() {
     let presets = value("--presets").unwrap_or_else(|| "medium,high".into());
     let per_frame = args.iter().any(|a| a == "--per-frame");
     let walk = args.iter().any(|a| a == "--walk");
+    let with_pond = args.iter().any(|a| a == "--pond");
     let (w, h) = value("--size")
         .and_then(|v| {
             let (w, h) = v.split_once('x')?;
@@ -55,6 +60,9 @@ fn main() {
         r.set_quality(quality);
         let items = village(&mut r, boxes);
         let door = swinging_door(&mut r);
+        if with_pond {
+            pond(&mut r);
+        }
         r.set_sun(&Sun::from_angles(200.0, 35.0));
         let eye = Vec3::new(0.0, 1.7, 0.0);
         let view = Mat4::look_at_rh(eye, eye + Vec3::new(0.2, -0.07, 1.0), Vec3::Y);
@@ -164,6 +172,30 @@ struct Scene {
     proj: Mat4,
 }
 
+/// A pond 2 cm over the ground, from 1 to 9 m ahead and from 5.5 m left to just short of the
+/// near door's hinge: the door's mirror image (seen 1.8 m ahead to its foot) lies on it. With a
+/// planar pass the reflection shades the shadow maps from the camera's mirrored view.
+fn pond(r: &mut Renderer) {
+    let mut m = MeshData::default();
+    m.add_quad(
+        [
+            Vec3::new(-5.5, 0.02, 1.0),
+            Vec3::new(-5.5, 0.02, 9.0),
+            Vec3::new(1.1, 0.02, 9.0),
+            Vec3::new(1.1, 0.02, 1.0),
+        ],
+        [[0.0; 2]; 4],
+    );
+    let mesh = r.add_mesh(&m.mesh()).expect("water");
+    let water = r.add_material(&Material {
+        base_color: [0.02, 0.04, 0.03, 0.45],
+        roughness: 0.05,
+        surface: Surface::Water,
+        ..Default::default()
+    });
+    r.add_item(mesh, water, &[Mat4::IDENTITY]);
+}
+
 /// A door 1 x 2.1 m, 8 cm thick, its hinge on the instance's origin: rotating the instance
 /// about y swings it.
 fn swinging_door(r: &mut Renderer) -> visioncraft_render::ItemId {
@@ -185,6 +217,8 @@ struct Frame {
     gpu_shadow_ms: f32,
     render_ms: f64,
     finish_ms: f64,
+    /// The cascades whose map the frame drew (`Renderer::shadow_cascades_drawn`).
+    maps: [bool; 4],
 }
 
 /// One run: `WARMUP` frames with the door closed where its hinge puts it, then `frames`
@@ -241,12 +275,14 @@ fn run(
                 .map_or(0.0, |(_, ms)| *ms),
             render_ms: rendered.duration_since(start).as_secs_f64() * 1000.0,
             finish_ms: finished.duration_since(rendered).as_secs_f64() * 1000.0,
+            maps: r.shadow_cascades_drawn(),
         }
     };
     for _ in 0..WARMUP {
         frame(r, 0.0, 0.0);
     }
     let mut histogram: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut maps_drawn = [0u32; 4];
     let (mut calls, mut draws, mut gpu, mut render, mut finish) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for i in 0..scene.frames {
         let t = i as f32 / scene.frames as f32;
@@ -256,12 +292,16 @@ fn run(
             0.0
         };
         let f = frame(r, angle, t);
+        for (n, drawn) in maps_drawn.iter_mut().zip(f.maps) {
+            *n += u32::from(drawn);
+        }
         if per_frame {
             println!(
-                "    frame {i} (eye z {:.2}): shadow draws {}, calls {}",
+                "    frame {i} (eye z {:.2}): shadow draws {}, calls {}, maps drawn {:?}",
                 if scene.walk { 4.0 * t } else { 0.0 },
                 f.shadow_draws,
-                f.shadow_calls
+                f.shadow_calls,
+                f.maps
             );
         }
         *histogram.entry(f.shadow_draws).or_default() += 1;
@@ -289,8 +329,9 @@ fn run(
         finish / n,
     );
     println!(
-        "    ({} items, {} measured frames after {WARMUP})",
-        scene.items, scene.frames
+        "    ({} items, {} measured frames after {WARMUP}; frames per cascade its map was drawn in: \
+         near {}, middle {} and {}, far {})",
+        scene.items, scene.frames, maps_drawn[0], maps_drawn[1], maps_drawn[2], maps_drawn[3]
     );
 }
 
