@@ -5395,7 +5395,6 @@ impl Renderer {
             lods_ms = stage.elapsed().as_secs_f64() * 1000.0;
         }
         let mut cascades = self.cascades();
-        self.stale_moved(&cascades);
         // Reuse the camera-centred last cascade while it still covers us.
         let last = cascades.count - 1;
         let cached = cascades.margin > 0.0;
@@ -5412,6 +5411,8 @@ impl Renderer {
                 passes = passes.max(layer as usize + 1);
             }
         }
+        // The moved items' shadow maps, judged with the camera's view and the reflections'.
+        self.stale_moved(&cascades, &planar, passes);
         // A view of this frame shades from the far cascade where the moved items left their
         // shadows (`far_dirty`): the far map is drawn again this frame.
         if cached && self.far_dirty.is_some() && self.far_dirty_sampled(&cascades, &planar, passes)
@@ -5422,9 +5423,10 @@ impl Renderer {
             Some(c) => c.proj == self.proj && c.eye.distance(self.eye) < cascades.margin,
             None => false,
         };
-        // The near cascade every frame; with three or more, the middle ones
-        // on alternate frames (sampled with the matrix they were rendered
-        // with; points they no longer cover fall through to the next one).
+        // The near cascade every frame; with three or more, the middle ones on alternate frames
+        // (sampled with the matrix they were rendered with; points they no longer cover fall
+        // through to the next one), and one more when `stale_moved` has a moved shadow reach a
+        // later cascade through the gap of a lagging one.
         let sun_moving = std::mem::take(&mut self.sun_moving);
         let mut refresh = [false; shadow::MAX_CASCADES];
         for (c, r) in refresh.iter_mut().enumerate().take(cascades.count) {
@@ -7324,6 +7326,17 @@ impl Renderer {
     ///   shadow can be sampled in (`ShadeView::shades_from`), is marked `cascade_stale`: still
     ///   sampled with its own matrix, redrawn by `cascade_refresh`. The cascades before the
     ///   first one it casts into (`set_item_shadow_cascades`) never held it;
+    /// * a middle map (not the first, not the cached far one) is drawn with the frame's view
+    ///   when `cascade_refresh` draws it anyway, or once it is marked stale with the sun
+    ///   standing still, and so covers its slice (`covers_now`): a moved shadow that a later
+    ///   cascade would shade only through its gap has that map drawn instead (`shaded_from`),
+    ///   not the far one. While the sun moves a stale middle map keeps its alternate frames,
+    ///   and nothing is sealed through its gap;
+    /// * a cascade (not the far one) a planar reflection of the frame shades the moved shadow
+    ///   from (`planar[..passes]`, the camera's mirrored view: no cascade after the first is
+    ///   sealed there) is marked too, whatever the camera's own view says of it: a floating
+    ///   mover above the view, seen in the water, keeps the maps its mirror image samples
+    ///   fresh;
     /// * the cached far cascade, when the view spares it: the shadow's reach goes into
     ///   `far_dirty`, and the frame one of its views samples it in draws the far map
     ///   (`far_dirty_sampled`), so a clip that played behind the camera leaves no ghost once
@@ -7340,7 +7353,7 @@ impl Renderer {
     /// plays near the eye leaves the cached far cascade alone, where every map used to be thrown
     /// away each frame. The scene changing for another reason drops them all beforehand
     /// (`invalidate_shadows`).
-    fn stale_moved(&mut self, cascades: &shadow::Cascades) {
+    fn stale_moved(&mut self, cascades: &shadow::Cascades, planar: &[(usize, f32)], passes: usize) {
         if self.reached.is_empty() {
             return;
         }
@@ -7352,7 +7365,20 @@ impl Renderer {
             .min(self.ground.map_or(f32::INFINITY, |g| g.height));
         let last = cascades.count - 1;
         let cached = cascades.margin > 0.0;
-        let view = self.shade_view(self.view, cascades);
+        let mut view = self.shade_view(self.view, cascades);
+        // Which cascades cover their slice of the view this frame (`covers_now`); a middle map
+        // made stale below is drawn this frame with the sun standing still, and covers.
+        let drawn_when_stale = self.draws_stale_middle();
+        let mut cover: [bool; shadow::MAX_CASCADES] =
+            std::array::from_fn(|c| self.covers_now(c, cascades, self.view));
+        // The planar reflections of the frame (each its plane's height) shade the same maps
+        // with the camera's mirrored view, in which no cascade after the first is sealed
+        // (`shade_view`): a shadow one of them can sample from a cascade has it redrawn,
+        // whatever the camera's own view says of it.
+        let mut reflections = [None; water::MAX_PLANES as usize];
+        for (slot, &(_, h)) in reflections.iter_mut().zip(planar).take(passes) {
+            *slot = Some(self.shade_view(self.view * mirror_matrix(h), cascades));
+        }
         let mut reached = std::mem::take(&mut self.reached);
         for &(before, after, from, skinned) in &reached {
             let Some(was) = before.zip(after).map(|(a, b)| union(a, b)) else {
@@ -7377,8 +7403,17 @@ impl Renderer {
                     // come (`far_dirty_sampled`), and goes when the map is drawn all the same.
                     self.far_dirty = Some(self.far_dirty.map_or(shadow, |d| union(d, shadow)));
                 }
-                if view.shades_from(shadow, c, &cascades.splits) {
+                let reflected = c < last
+                    && reflections
+                        .iter()
+                        .flatten()
+                        .any(|v| v.shades_from(shadow, c, &cascades.splits));
+                if reflected || self.shaded_from(&mut view, &mut cover, shadow, c, &cascades.splits)
+                {
                     self.cascade_stale[c] = true;
+                    if c < last && drawn_when_stale {
+                        cover[c] = true;
+                    }
                 }
             }
             if !skinned && self.snow_drawn.is_some_and(|m| !outside(m, was, false)) {
@@ -7390,17 +7425,71 @@ impl Renderer {
         self.reached = reached;
     }
 
+    /// Whether the camera's view shades from cascade `c` anywhere in `b`
+    /// (`ShadeView::shades_from`), judged with the cascades before it that cover their slice
+    /// this frame (`cover`): in its own sampled range (all of them covering) it does, whatever
+    /// the gaps; only through the gap of a middle map, that map is drawn this frame instead
+    /// (`seal`) and nothing does: the cascade is still marked when the shadow lies in its own
+    /// range, and not when it would reach it only from below. While the sun moves nothing is
+    /// sealed through a gap (`draws_stale_middle`): the cascade is marked, as it always was.
+    fn shaded_from(
+        &mut self,
+        view: &mut ShadeView,
+        cover: &mut [bool; shadow::MAX_CASCADES],
+        b: Bounds,
+        c: usize,
+        splits: &[f32; shadow::MAX_CASCADES],
+    ) -> bool {
+        view.sealed[c] = true;
+        if view.shades_from(b, c, splits) {
+            return true;
+        }
+        // Only from below that range, through the gap of a middle map before it.
+        view.sealed[c] = cover[..c].iter().all(|&j| j);
+        if !view.shades_from(b, c, splits) {
+            return false;
+        }
+        if !self.draws_stale_middle() {
+            return true;
+        }
+        self.seal(c, cover);
+        view.sealed[c] = true;
+        false
+    }
+
+    /// Closes the gaps before cascade `c` for the camera's view: the middle maps that do not
+    /// cover their slice this frame (`cover`) are made stale, which `cascade_refresh` turns
+    /// into a draw this frame (`draws_stale_middle`): made for the frame's view, each covers
+    /// its slice as a never-drawn map does (`covers_slice`), and nothing of a slice before `c`
+    /// falls through to it. With four cascades one middle map is drawn by the frame's schedule
+    /// each frame, so at most the other one is a gap.
+    fn seal(&mut self, c: usize, cover: &mut [bool; shadow::MAX_CASCADES]) {
+        for j in 1..c {
+            if !cover[j] {
+                self.cascade_stale[j] = true;
+                cover[j] = true;
+            }
+        }
+    }
+
+    /// Whether `cascade_refresh` draws a stale middle map this frame: the sun stands still and
+    /// lights the scene (while it moves, a stale middle map keeps its alternate frames; unlit,
+    /// nothing draws).
+    fn draws_stale_middle(&self) -> bool {
+        !self.sun_moving && self.sun.illuminance > 0.0
+    }
+
     /// The view `view` as one that shades from the frame's cascades: the camera's, or a planar
     /// reflection's (the camera's mirrored in a water plane, `mirror_matrix`).
     fn shade_view(&self, view: Mat4, cascades: &shadow::Cascades) -> ShadeView {
         let mut sealed = [true; shadow::MAX_CASCADES];
-        // `covers_slice` takes a cascade drawn this frame (the first, or one without a map) as
-        // covering because it is drawn with the camera's view: that says nothing of a mirrored
-        // view's slices, so for any other view no cascade after the first is sealed (its
+        // A cascade drawn this frame covers the slice of the camera's view (the first, one
+        // without a map, a middle one of this frame: `covers_now`), which says nothing of a
+        // mirrored view's slices: for any other view no cascade after the first is sealed (its
         // sampled range reaches down to the eye).
         let own = view == self.view;
         for (k, s) in sealed.iter_mut().enumerate().take(cascades.count).skip(1) {
-            *s = own && (0..k).all(|j| self.covers_slice(j, cascades, view));
+            *s = own && (0..k).all(|j| self.covers_now(j, cascades, view));
         }
         ShadeView {
             view,
@@ -7409,11 +7498,39 @@ impl Renderer {
         }
     }
 
+    /// Whether cascade `c` covers its slice of the camera's view this frame: with the map it
+    /// was last drawn with (`covers_slice`), or with the one it is drawn with now
+    /// (`middle_drawn`), which is made for the frame's view as a never-drawn map's is.
+    fn covers_now(&self, c: usize, cascades: &shadow::Cascades, view: Mat4) -> bool {
+        self.covers_slice(c, cascades, view)
+            || self.middle_drawn(c, cascades.count, self.cascade_stale[c])
+    }
+
+    /// Whether middle cascade `c` (not the first, not the cached far one) is drawn this frame
+    /// for a reason of its own (`cascade_refresh`): never drawn, its alternate frame, or stale
+    /// with the sun standing still. `stale_moved` may still add a draw (`seal`).
+    fn middle_drawn(&self, c: usize, count: usize, stale: bool) -> bool {
+        0 < c
+            && c + 1 < count
+            && cascade_refresh(
+                c,
+                count,
+                false,
+                false,
+                self.cascade_rendered[c].is_some(),
+                self.frame,
+                self.sun_moving,
+                stale,
+                self.sun.illuminance > 0.0,
+            )
+    }
+
     /// Whether cascade `c`'s map covers the whole slice of `view` it shades (the slice lies
     /// in a sphere, `shadow::slice_sphere_world`; the map is that sphere's box in light space,
     /// snapped to whole texels): nothing of the slice then falls through to the next cascade.
     /// The first cascade is drawn every frame with the view of the frame, and one never drawn
-    /// (or dropped this frame) is drawn this frame with it: both cover.
+    /// (or dropped this frame) is drawn this frame with it: both cover. So does a middle map of
+    /// this frame, which `covers_now` adds.
     fn covers_slice(&self, c: usize, cascades: &shadow::Cascades, view: Mat4) -> bool {
         if c == 0 {
             return true;
@@ -10594,7 +10711,18 @@ mod tests {
     /// azimuth 200, in front of the eye: shadows fall towards it.
     fn mover_scene(height: f32, cascades: u32) -> (wgpu::Device, wgpu::Queue, Renderer, ItemId) {
         let (device, queue) = pollster::block_on(headless_device()).expect("device");
-        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let (r, mover) = mover_scene_on(&device, &queue, height, cascades);
+        (device, queue, r, mover)
+    }
+
+    /// `mover_scene` on a given device and queue.
+    fn mover_scene_on(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        height: f32,
+        cascades: u32,
+    ) -> (Renderer, ItemId) {
+        let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
         r.resize(64, 36);
         r.set_quality(Quality {
             cascades,
@@ -10624,15 +10752,19 @@ mod tests {
         let eye = Vec3::new(0.0, 1.7, 0.0);
         let (view, proj, _) = demo::camera(eye, eye + Vec3::Z, 16.0 / 9.0);
         r.set_camera(view, proj, eye);
-        (device, queue, r, mover)
+        (r, mover)
     }
 
-    /// What a frame does with the moved items' bounds (`update_moved`, then `stale_moved` on the
-    /// frame's cascades), without rendering: the stale marks it leaves.
+    /// What the frame to come does with the moved items' bounds (`update_moved`, then
+    /// `stale_moved` on its cascades), without rendering: the stale marks it leaves. The frame
+    /// is counted as `render_part` counts it: which middle maps it draws is part of the marks.
+    /// Without a planar reflection (`render_part` hands `stale_moved` the frame's).
     fn stale_after(r: &mut Renderer) -> [bool; shadow::MAX_CASCADES] {
         r.update_moved();
         let cascades = r.cascades();
-        r.stale_moved(&cascades);
+        r.frame += 1;
+        r.stale_moved(&cascades, &[], 0);
+        r.frame -= 1;
         r.cascade_stale
     }
 
@@ -10736,13 +10868,17 @@ mod tests {
         );
     }
 
-    /// The lower bound of a cascade's sampled range holds only while the cascade before covers
-    /// its whole slice: a point that one misses falls through to it, at any depth. With the
-    /// camera still, a box 2 m ahead with a 0.6 m shadow marks the near cascade alone (four
-    /// cascades; the second is first sampled 3.8 m away). After the camera jumps 6 m sideways,
-    /// the middle maps were drawn for the eye before and cover their new slices no more: the
-    /// box's shadow can be sampled from the third and the far one through the gaps, and both
-    /// are marked; the second still cannot be (the near cascade covers its slice).
+    /// The lower bound of a cascade's sampled range holds only while every cascade before
+    /// covers its whole slice: a point that one misses falls through to the next, at any depth.
+    /// With the camera still, a box 2 m ahead with a 0.6 m shadow marks the near cascade alone
+    /// (four cascades; the second is first sampled 3.8 m away). After the camera jumps 6 m
+    /// sideways, both middle maps were drawn for the eye before and cover their new slices no
+    /// more. The frame to come is the second map's (its alternate frame): drawn with the
+    /// frame's view, it covers; the third is not this frame's, and the box's shadow (2 m)
+    /// would reach the far cascade only through its gap. With the sun standing still the third
+    /// map is drawn in the far one's place and the far one is not marked. While the sun moves a
+    /// stale middle map keeps its alternate frames, nothing is sealed through its gap, and the
+    /// far cascade is marked (`sun_moving`).
     #[test]
     fn a_camera_jump_drops_the_lower_bound_of_the_cascades_after_a_gap() {
         let (device, queue, mut r, mover) = mover_scene(1.0, 4);
@@ -10756,32 +10892,77 @@ mod tests {
         let (view, proj, _) = demo::camera(eye, eye + Vec3::Z, 16.0 / 9.0);
         r.set_camera(view, proj, eye);
         r.set_instance(mover, 0, at_box(6.2, 2.0));
-        assert_eq!(stale_after(&mut r), [true, false, true, true]);
+        let cascades = r.cascades();
+        assert!(
+            !r.covers_slice(1, &cascades, view) && !r.covers_slice(2, &cascades, view),
+            "both middle maps keep the eye before's"
+        );
+        // The near map is marked for the box's place before the move: it lies in the map of
+        // the eye before.
+        assert_eq!(
+            stale_after(&mut r),
+            [true, false, true, false],
+            "the third map is drawn instead of the far one"
+        );
+        r.cascade_stale = [false; shadow::MAX_CASCADES];
+        r.sun_moving = true;
+        r.set_instance(mover, 0, at_box(6.3, 2.0));
+        // Both places lie outside the near map of the eye before: it is not marked (and is
+        // drawn every frame all the same).
+        assert_eq!(
+            stale_after(&mut r),
+            [false, false, false, true],
+            "the far cascade is marked through the third's gap"
+        );
+        r.sun_moving = false;
     }
 
     /// The lower bound of a cascade's sampled range drops to the eye when any cascade before it
     /// has a gap, not only the one just before: a point one map misses falls through to the
     /// next, which may miss it too. Four cascades, a box 7 m ahead (in the second cascade's
-    /// slice). The eye moves half a metre: the frame draws the near cascade and the third, and
-    /// the second keeps the map of the eye before (a gap). The box's shadow is sampled from the
-    /// second and the third cascade, and from the far one through the gap; the near map does
-    /// not hold the box.
+    /// slice). Three frames at the first eye, so that the frame to come is the third map's (its
+    /// alternate frame), not the second's; then the eye moves half a metre: the second keeps
+    /// the map of the eye before (a gap) and the third covers. While the sun moves, the second
+    /// is not drawn before its own alternate frame and nothing is sealed through its gap: the
+    /// box's shadow is sampled from the second and the third cascade, and from the far one
+    /// through the gap; the near map does not hold the box. With the sun standing still the
+    /// second is drawn that frame all the same (the shadow lies in its range), it covers, and
+    /// nothing beyond it is marked.
     #[test]
     fn a_gap_in_any_earlier_cascade_drops_the_lower_bound_to_the_eye() {
         let (device, queue, mut r, mover) = mover_scene(1.0, 4);
         r.set_instance(mover, 0, at_box(0.0, 7.0));
-        frame(&device, &queue, &mut r);
+        for _ in 0..3 {
+            frame(&device, &queue, &mut r);
+        }
         let eye = Vec3::new(0.5, 1.7, 0.0);
         let (view, proj, _) = demo::camera(eye, eye + Vec3::Z, 16.0 / 9.0);
         r.set_camera(view, proj, eye);
-        frame(&device, &queue, &mut r);
-        let cascades = r.cascades();
+        let (cascades, next) = (r.cascades(), r.frame + 1);
         assert!(
-            !r.covers_slice(1, &cascades, view) && r.covers_slice(2, &cascades, view),
-            "the second map has a gap, the third covers its slice"
+            !r.covers_slice(1, &cascades, view) && !r.covers_slice(2, &cascades, view),
+            "both middle maps keep the eye before's"
+        );
+        assert!(
+            !cascade_refresh(1, 4, false, false, true, next, false, false, true)
+                && cascade_refresh(2, 4, false, false, true, next, false, false, true),
+            "the frame to come is the third map's, not the second's"
         );
         r.set_instance(mover, 0, at_box(0.2, 7.0));
-        assert_eq!(stale_after(&mut r), [false, true, true, true]);
+        assert_eq!(
+            stale_after(&mut r),
+            [false, true, false, false],
+            "the sun standing still: the second map, drawn for its own sake, covers"
+        );
+        r.cascade_stale = [false; shadow::MAX_CASCADES];
+        r.sun_moving = true;
+        r.set_instance(mover, 0, at_box(0.3, 7.0));
+        assert_eq!(
+            stale_after(&mut r),
+            [false, true, true, true],
+            "the sun moving: the third and the far one through the second's gap"
+        );
+        r.sun_moving = false;
     }
 
     /// Through `render`: a mover the cached far cascade does not shade from leaves its cache
@@ -10815,6 +10996,320 @@ mod tests {
         assert_ne!(r.cascade_rendered[1], drawn);
     }
 
+    /// The scene of the walking-camera tests: `mover_scene`'s at HIGH (2048-texel maps; four
+    /// cascades: the near one to 4.4 m, the middle ones to 10.3 and 24 m on alternate frames,
+    /// the far one cached round the eye with a 12 m margin and first sampled 21.9 m away), the
+    /// mover where `pose` puts it.
+    fn walking_scene(pose: Mat4) -> (wgpu::Device, wgpu::Queue, Renderer, ItemId) {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let (r, mover) = walking_scene_on(&device, &queue, pose);
+        (device, queue, r, mover)
+    }
+
+    /// `walking_scene` on a given device and queue.
+    fn walking_scene_on(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pose: Mat4,
+    ) -> (Renderer, ItemId) {
+        let (mut r, mover) = mover_scene_on(device, queue, 1.0, 4);
+        r.set_quality(Quality::HIGH);
+        r.set_instance(mover, 0, pose);
+        (r, mover)
+    }
+
+    /// The camera `steps` frames into the walk: 3 cm ahead and a quarter of a degree round
+    /// per frame from the origin, looking `down` degrees below the horizon.
+    fn walking_camera(steps: u32, down: f32) -> demo::Camera {
+        let (yaw, pitch) = (0.25f32.to_radians() * steps as f32, down.to_radians());
+        let eye = Vec3::new(0.0, 1.7, 0.03 * steps as f32);
+        demo::camera(
+            eye,
+            eye + Vec3::new(
+                yaw.sin() * pitch.cos(),
+                -pitch.sin(),
+                yaw.cos() * pitch.cos(),
+            ),
+            16.0 / 9.0,
+        )
+    }
+
+    /// `frames` of the walk: frame `i` (from 1) has the camera `walking_camera(i, 0.0)` and
+    /// the mover where `pose(i)` puts it (a clip playing).
+    fn walk(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        r: &mut Renderer,
+        mover: ItemId,
+        frames: u32,
+        pose: &dyn Fn(u32) -> Mat4,
+    ) {
+        for i in 1..=frames {
+            let (view, proj, eye) = walking_camera(i, 0.0);
+            r.set_camera(view, proj, eye);
+            r.set_instance(mover, 0, pose(i));
+            frame(device, queue, r);
+        }
+    }
+
+    /// The mover as a door hinged at its corner `ahead` metres ahead, `i` half-degrees open.
+    fn swinging(ahead: f32, i: u32) -> Mat4 {
+        Mat4::from_translation(Vec3::new(-0.5, 0.0, ahead))
+            * Mat4::from_rotation_y((0.5 * i as f32).to_radians())
+    }
+
+    /// The mover as a box `ahead` metres ahead that slid 2 cm per frame to the side.
+    fn sliding(ahead: f32, i: u32) -> Mat4 {
+        at_box(0.02 * i as f32, ahead)
+    }
+
+    /// The colour bytes of `a` and `b` that differ, and by how much at most.
+    fn colour_delta(a: &[u8], b: &[u8]) -> (usize, u8) {
+        let mut bytes = 0;
+        let mut worst = 0;
+        for (x, y) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+            for c in 0..3 {
+                let d = x[c].abs_diff(y[c]);
+                bytes += usize::from(d != 0);
+                worst = worst.max(d);
+            }
+        }
+        (bytes, worst)
+    }
+
+    /// Through `render`, at HIGH (four cascades: the near one every frame, two middle ones on
+    /// alternate frames, the far one cached round the eye): a clip plays by the eye while the
+    /// camera walks 3 cm and turns a quarter of a degree a frame for 60 frames (1.8 m, within
+    /// the far cache's 12 m margin). A door 4 m ahead swinging half a degree a frame, and a
+    /// box 3 m ahead sliding 2 cm a frame: their shadows lie within 4.5 m of the eye, and the
+    /// far cascade is first sampled 21.9 m away, so no pixel of the walk can show their change
+    /// from the far map, and it is drawn in none of the 60 frames. A middle map that lags
+    /// (drawn for the view of the frame before, and two texels short of covering its slice) is
+    /// drawn that frame instead (`stale_moved`). It used to go otherwise: every middle map was
+    /// at least a frame old when `stale_moved` tested it, each lagging one was a gap that
+    /// dropped the far cascade's range to the eye, and the far map was drawn in every other
+    /// frame at least.
+    #[test]
+    fn a_walking_camera_with_a_clip_by_the_eye_does_not_redraw_the_far_map() {
+        let far_draws_in_the_walk = |pose: &dyn Fn(u32) -> Mat4| -> u32 {
+            let (device, queue, mut r, mover) = walking_scene(pose(0));
+            frame(&device, &queue, &mut r);
+            let before = r.far_draws;
+            walk(&device, &queue, &mut r, mover, 60, pose);
+            r.far_draws - before
+        };
+        assert_eq!(
+            far_draws_in_the_walk(&|i| swinging(4.0, i)),
+            0,
+            "a door 4 m ahead swinging: its shadow reaches the second cascade's range"
+        );
+        assert_eq!(
+            far_draws_in_the_walk(&|i| sliding(3.0, i)),
+            0,
+            "a box 3 m ahead sliding: its shadow lies in the near cascade's range alone"
+        );
+    }
+
+    /// The same walk with the mover where its shadow really is sampled from the far cascade: a
+    /// box 30 m ahead (the far cascade's own range starts 21.9 m away) sliding 2 cm a frame.
+    /// The far map is drawn in every frame: the rule spares it only where no pixel can show
+    /// the mover's change from it. A mover 15 m ahead lies in the third cascade's own range
+    /// (9.4 to 24 m): that map is drawn every frame with the frame's view, and the far one in
+    /// none (it used to be drawn every frame through the gaps of the middle maps).
+    #[test]
+    fn a_walking_camera_redraws_the_far_map_for_a_shadow_sampled_from_it() {
+        let (device, queue, mut r, mover) = walking_scene(sliding(30.0, 0));
+        frame(&device, &queue, &mut r);
+        let far_draws = r.far_draws;
+        walk(&device, &queue, &mut r, mover, 60, &|i| sliding(30.0, i));
+        assert_eq!(r.far_draws, far_draws + 60, "drawn in every frame");
+        let (device, queue, mut r, mover) = walking_scene(sliding(15.0, 0));
+        frame(&device, &queue, &mut r);
+        let far_draws = r.far_draws;
+        for i in 1..=60 {
+            let (view, proj, eye) = walking_camera(i, 0.0);
+            r.set_camera(view, proj, eye);
+            r.set_instance(mover, 0, sliding(15.0, i));
+            frame(&device, &queue, &mut r);
+            assert_eq!(
+                r.cascade_rendered[2],
+                Some(r.cascades().view_proj[2]),
+                "frame {i}: the third map with the frame's view"
+            );
+            assert_eq!(r.far_draws, far_draws, "frame {i}: the far map is spared");
+        }
+    }
+
+    /// The sea of the reflection scene: level 0, a light swell.
+    fn calm_sea() -> Sea {
+        Sea {
+            level: 0.0,
+            wave_height_m: 0.2,
+            peak_wavelength_m: 4.0,
+            direction: [0.0, 1.0],
+            color: [0.02, 0.05, 0.08],
+            turbidity: 0.5,
+            flow: [0.0, 0.0],
+            foam: 0.1,
+            freezes: false,
+            outline: Vec::new(),
+            coast: Vec::new(),
+        }
+    }
+
+    /// The mover of the reflection scene: a 2 m box, `i` steps of 2 cm to the side, floating
+    /// with its base 5 m up, 12 m ahead.
+    fn floating(i: u32) -> Mat4 {
+        Mat4::from_translation(Vec3::new(0.02 * i as f32, 5.0, 12.0))
+    }
+
+    /// A scene for the planar reflection of the walking tests: no ground, the sea at y = 0
+    /// (a planar pass), and the floating box, at HIGH, for the walking camera that looks 15
+    /// degrees down (`walking_camera(i, 15.0)`). With a 50 degree field of view the top edge of
+    /// that view is 10 degrees above the horizon: the box (its base 3.3 m above the eye, 11 m
+    /// ahead at the nearest) is above it, so the camera's own view shades from no cascade at
+    /// the box. Its mirror image is inside the view, 12 to 15 m away along the view axis,
+    /// where the sea's reflection shades it and nothing is sealed; the box lies in the third
+    /// map's light box (its slice's sphere reaches back to the eye). The sun at 45 degrees from
+    /// behind the eye throws the box's shadow onto the water 16 to 20 m ahead: in the third
+    /// cascade's range (10.3 to 24 m).
+    fn floating_scene_on(device: &wgpu::Device, queue: &wgpu::Queue) -> (Renderer, ItemId) {
+        let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r.resize(64, 36);
+        r.set_quality(Quality::HIGH);
+        r.set_sea(Some(calm_sea()));
+        r.set_sun(&Sun::from_angles(20.0, 45.0));
+        let material = r.add_material(&Material::default());
+        let mut m = demo::MeshData::default();
+        m.add_box(Vec3::ZERO, Vec3::splat(2.0));
+        let mesh = r.add_mesh(&m.mesh()).expect("mesh");
+        let mover = r.add_item(mesh, material, &[floating(0)]);
+        let (view, proj, eye) = walking_camera(0, 15.0);
+        r.set_camera(view, proj, eye);
+        (r, mover)
+    }
+
+    /// Through `render`, at HIGH, with the sea's planar reflection in view: the floating box
+    /// moves 2 cm a frame while the camera walks (looking 15 degrees down). The box is above
+    /// the camera's view, so the camera's own cascades are not marked for it; the reflection
+    /// shades its mirror image from the third cascade, where nothing is sealed, and its shadow
+    /// lies on the water in that cascade's range. The third map is drawn in every frame then,
+    /// the frames the second map is scheduled and the third lags included. It used to keep the
+    /// frame before's map on those frames: the box's shadow of the frame before, in the water.
+    #[test]
+    fn a_planar_reflection_keeps_the_middle_maps_a_mover_reaches_fresh() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let (mut r, mover) = floating_scene_on(&device, &queue);
+        frame(&device, &queue, &mut r);
+        assert!(
+            r.stats()
+                .water
+                .iter()
+                .any(|w| w.item.is_none() && w.tier == WaterTier::Planar),
+            "the sea has a planar pass: {:?}",
+            r.stats().water
+        );
+        let b = r.items[mover.0 as usize].as_ref().unwrap().bounds.unwrap();
+        let cascades = r.cascades();
+        assert!(
+            !outside(r.cascade_rendered[2].unwrap(), b, false),
+            "the box lies in the third map's light box"
+        );
+        assert!(
+            !r.shade_view(r.view, &cascades)
+                .shades_from(b, 2, &cascades.splits),
+            "the camera's view does not shade the box from the third cascade"
+        );
+        assert!(
+            r.shade_view(r.view * mirror_matrix(0.0), &cascades)
+                .shades_from(b, 2, &cascades.splits),
+            "the sea's reflection does"
+        );
+        for i in 1..=60 {
+            let (view, proj, eye) = walking_camera(i, 15.0);
+            r.set_camera(view, proj, eye);
+            r.set_instance(mover, 0, floating(i));
+            frame(&device, &queue, &mut r);
+            assert_eq!(
+                r.cascade_rendered[2],
+                Some(r.cascades().view_proj[2]),
+                "frame {}: the third map with the frame's view",
+                i + 1
+            );
+        }
+    }
+
+    /// Every frame of a walk is a full redraw's. Two renderers of the same scene walk the same
+    /// walk (the camera `camera(i)`, the mover `pose(i)`): one as the app runs it, with its
+    /// shadow caches, and one that redraws every shadow map every frame (`refresh_shadows`).
+    /// From the second frame on, each frame of the first is the second's, byte for byte, at
+    /// 256x144. A map that still showed the mover's shadow of the frame before, sampled
+    /// anywhere (the camera's view, a planar reflection's), would differ: a difference is a
+    /// finding, not a tolerance.
+    fn assert_the_walk_is_a_full_redraw_s(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: impl Fn() -> (Renderer, ItemId),
+        camera: impl Fn(u32) -> demo::Camera,
+        pose: &dyn Fn(u32) -> Mat4,
+        frames: u32,
+    ) {
+        const SIZE: (u32, u32) = (256, 144);
+        let (mut cached, mover) = scene();
+        let (mut full, mover_full) = scene();
+        for r in [&mut cached, &mut full] {
+            r.resize(SIZE.0, SIZE.1);
+        }
+        for i in 0..=frames {
+            let (view, proj, eye) = camera(i);
+            for (r, m) in [(&mut cached, mover), (&mut full, mover_full)] {
+                r.set_camera(view, proj, eye);
+                r.set_instance(m, 0, pose(i));
+            }
+            full.refresh_shadows();
+            let a = pixels(&mut cached, device, queue, SIZE.0, SIZE.1);
+            let b = pixels(&mut full, device, queue, SIZE.0, SIZE.1);
+            if i > 0 {
+                assert_eq!(
+                    colour_delta(&a, &b),
+                    (0, 0),
+                    "frame {}: colour bytes that differ from a full redraw's",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    /// The door 4 m ahead swings through the walk of the mark tests: every frame from the
+    /// second on is a full redraw's. (The frame after the walk used to be compared with a
+    /// fresh renderer's alone, at 64x36.)
+    #[test]
+    fn every_frame_of_the_walk_is_a_full_redraw_s() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        assert_the_walk_is_a_full_redraw_s(
+            &device,
+            &queue,
+            || walking_scene_on(&device, &queue, swinging(4.0, 0)),
+            |i| walking_camera(i, 0.0),
+            &|i| swinging(4.0, i),
+            60,
+        );
+    }
+
+    /// The same over water: the sea's planar reflection in view and the floating box, the
+    /// scene of `a_planar_reflection_keeps_the_middle_maps_a_mover_reaches_fresh`.
+    #[test]
+    fn every_frame_of_the_walk_over_water_is_a_full_redraw_s() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        assert_the_walk_is_a_full_redraw_s(
+            &device,
+            &queue,
+            || floating_scene_on(&device, &queue),
+            |i| walking_camera(i, 15.0),
+            &floating,
+            60,
+        );
+    }
     /// A mover the far map is spared for, because no view of the frame samples its shadow
     /// from the far cascade, is not lost: its reach is kept (`far_dirty`) and the frame a view
     /// samples it in draws the far map again. A door's clip playing 30 m behind the camera (in
