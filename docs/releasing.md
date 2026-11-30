@@ -22,9 +22,10 @@ each needs the owner's go.
 
 4. **Rehearse.** In Actions, run the "release" workflow on `main`, leave `tag` empty and
    `dry_run` on (the default). It verifies that commit, runs the CI gate on it and builds every
-   archive under the workspace version. The archives, `SHA256SUMS` and the notes are kept as
-   workflow artifacts; nothing is published. Fix and repeat until it is green. No tag exists
-   yet at this point, so nothing can be published by accident.
+   archive and the AppImage under the workspace version. The archives, the AppImage,
+   `SHA256SUMS` and the notes are kept as workflow artifacts; nothing is published. Fix and
+   repeat until it is green. No tag exists yet at this point, so nothing can be published by
+   accident.
 
 5. **Check and tag the commit** on `main`:
 
@@ -41,7 +42,8 @@ each needs the owner's go.
 6. **Push the tag**: `git push origin vX.Y.Z`. That push is the go. The pipeline verifies the
    tag, runs the gate, builds, checksums, writes the notes and publishes.
 
-7. **Look at the release page**: the title, the notes, three archives and `SHA256SUMS`.
+7. **Look at the release page**: the title, the notes, three archives, the AppImage and
+   `SHA256SUMS`.
 
 A tag is never moved. A wrong one is deleted together with its release, and cut again under a
 new patch version.
@@ -60,9 +62,9 @@ previous release".
 |---|---|
 | `verify` | `tools/release/verify-tag.sh`: the tag exists and is annotated, is named `v<workspace version>`, and a release tag is on `main`. Fails before anything is built. |
 | `gate` | The CI workflow (`.github/workflows/ci.yml`), called on the tagged commit: fmt, clippy, tests, the wasm32 check and cargo-deny. |
-| `build-desktop`, `build-web`, `build-source` | The three archives, below. |
-| `checksums` | `SHA256SUMS` over the three archives. |
-| `notes` | `tools/release` (the crate `release-notes`): the notes, below. |
+| `build-desktop`, `build-web`, `build-source` | The three archives, below. `build-desktop` also packs the AppImage from the binaries it built. |
+| `checksums` | `SHA256SUMS` over the three archives and the AppImage. |
+| `notes` | `tools/release` (the crate `release`, run as `cargo xtask`): the notes, below. |
 | `publish` | `gh release create`, only when every job before it succeeded. |
 
 Every job after `verify` checks out the commit that `verify` verified. The workflow can also be
@@ -83,17 +85,81 @@ name:
 - `visioncraft-source-<version>-any.tar.gz`: `git archive` of the tagged commit, without
   `assets/`.
 
-The asset library is in none of them (see below).
+The AppImage is not an archive; it has its own section below. The asset library is in none of
+them, nor in the AppImage (see below).
+
+## The AppImage
+
+A release has one file that runs the window and the CLI without an install:
+`visioncraft-<tag>-x86_64.AppImage`, packed in the `build-desktop` job by
+`cargo xtask appimage` (the crate `release` in `tools/release`, from the same release binaries
+as the desktop archive). It holds the two Linux x86_64 programs, a desktop entry, an icon and
+the licence, and nothing of a system: no C library, no Vulkan loader, no graphics driver, no
+asset library. So, like the plain window binary, **it needs a Vulkan driver** (on Debian and
+Ubuntu `mesa-vulkan-drivers`, or the driver of the GPU), and it runs where the plain binaries
+run: on the glibc of the CI runner or newer.
+
+1. Make it executable, once: `chmod +x visioncraft-v0.1.1-x86_64.AppImage`.
+2. Double-click it, or run it: the window opens. A project file is an argument,
+   `./visioncraft-v0.1.1-x86_64.AppImage garden.visioncraft`; the window's own options
+   (`--assets <dir>`, `--control [PORT]`) are passed on unchanged.
+3. The command line is behind `--cli`, the first argument; everything after it goes to
+   `visioncraft-cli` unchanged:
+
+   ```sh
+   ./visioncraft-v0.1.1-x86_64.AppImage --cli --version
+   ./visioncraft-v0.1.1-x86_64.AppImage --cli render garden.visioncraft --out garden.png
+   ./visioncraft-v0.1.1-x86_64.AppImage --cli mcp
+   ```
+
+   A link to the AppImage named `visioncraft-cli` is the command line too, which is how a
+   plain `visioncraft-cli` gets onto `PATH`:
+
+   ```sh
+   ln -s /path/to/visioncraft-v0.1.1-x86_64.AppImage ~/.local/bin/visioncraft-cli
+   visioncraft-cli --version
+   ```
+
+   `--cli` is reserved as the first word of the command line.
+
+The file is mounted through FUSE when it starts, which needs the `fusermount` program (the
+package `fuse3` on Debian, Ubuntu and Fedora). Where FUSE is missing or not allowed, extract
+and run instead:
+
+```sh
+./visioncraft-v0.1.1-x86_64.AppImage --appimage-extract-and-run
+```
+
+Without the asset library the window starts, with objects and library materials unavailable
+(see below): point it at one with `--assets <dir>`, or run it from a folder that has `assets/`.
+In an X11 session the window needs xkbcommon's X11 library (`libxkbcommon-x11-0` on Debian and
+Ubuntu, `libxkbcommon-x11` on Fedora), which KDE and most X11 desktops install; in a Wayland
+session it does not.
+
+Building one by hand needs the release binaries and the packer's programs (`file`,
+`desktop-file-validate`, `sha256sum`, and `curl` for the first download):
+
+```sh
+cargo build --locked --release -p visioncraft-cli -p visioncraft
+cargo xtask appimage --tag vX.Y.Z --out dist
+```
+
+The packer (appimagetool 1.9.1) and the runtime it embeds (the type 2 runtime of 20251108) are
+downloaded once, checked against the sha256 pinned in `tools/release/src/appimage.rs` and kept
+in `$XDG_CACHE_HOME/visioncraft`. `VISIONCRAFT_APPIMAGETOOL` and `VISIONCRAFT_APPIMAGE_RUNTIME`
+name copies of the two files instead.
 
 ## Release notes
 
-`cargo run -p release-notes -- vX.Y.Z` prints what the release will say; run it before pushing
-the tag. The notes are:
+`cargo xtask notes vX.Y.Z` prints what the release will say; run it before pushing the tag. The
+notes are:
 
 - the Conventional Commits since the previous release tag, newest first: breaking changes (`!`
   or a `BREAKING CHANGE:` footer), then `feat`, `fix` and `perf`, each as
   `- **scope:** description`; every other commit is folded away under "Other changes";
 - the git tags the manifests pin (`Pins`);
+- the files of the release (`Files`): the three archives, the AppImage and `SHA256SUMS`, named
+  after the version;
 - how to get the asset library.
 
 A commit outside the Conventional Commits scheme (`Curved houses: ...`) lands under "Other
@@ -102,9 +168,10 @@ changes" with its subject as is, so a feature that should be listed needs a `fea
 
 ## The asset library
 
-`assets/` is far too large to ship and is rebuilt from its CC0 and CC-BY sources anyway: build
-it from a source checkout with `tools/visioncraft-assets` (see "Assets" in the README). The
-desktop application takes the directory with `--assets <dir>`; the web build loads it from
+`assets/` is far too large to ship (about 890 MB built) and is rebuilt from its CC0 and CC-BY
+sources anyway: build it from a source checkout with `tools/visioncraft-assets` (see "Assets" in
+the README). The desktop application takes the directory with `--assets <dir>`; the AppImage
+passes the option on, to the window and to the CLI behind `--cli`; the web build loads it from
 `assets/` beside the page.
 
 ## Pinning a release from another project
