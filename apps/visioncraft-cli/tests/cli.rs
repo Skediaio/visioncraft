@@ -265,7 +265,10 @@ fn the_cli_lists_the_clips_of_a_model() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(lines(&out), vec![json!({"clips": [], "warnings": []})]);
+    assert_eq!(
+        lines(&out),
+        vec![json!({"clips": [], "warnings": [], "skin": null})]
+    );
 
     let out = cli(
         &[
@@ -315,7 +318,11 @@ fn the_cli_lists_the_clips_of_a_model() {
             replies[0]["ok"].clone(),
             replies[0]["result"].clone()
         ),
-        (json!(1), json!(true), json!({"clips": [], "warnings": []}))
+        (
+            json!(1),
+            json!(true),
+            json!({"clips": [], "warnings": [], "skin": null})
+        )
     );
 }
 
