@@ -20,6 +20,8 @@ pub struct TextureDesc<'a> {
     pub repeat: bool,
 }
 
+/// A texture of one `Renderer` (`Renderer::add_texture`): an index into its own, so an id means
+/// nothing to another renderer, where a map that does not resolve draws as the placeholder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(pub(crate) u32);
 
