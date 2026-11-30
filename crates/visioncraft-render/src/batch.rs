@@ -169,6 +169,11 @@ const ARENA_FLOOR: u32 = 1 << 16;
 /// of MiB in one go (GameCraft's town: up to 1.4 GB, twice, in its first scene).
 pub const ARENA_COPY_LIMIT: u32 = 1 << 21;
 
+/// The most arenas one reserve ([`MeshRanges::reserve`]) starts: 65 536 of the device's largest
+/// buffer is more than any device holds, and a request past it (a host's overflow) would
+/// otherwise be divided for a long time before the first buffer fails to be made.
+pub const RESERVE_ARENAS_MAX: u64 = 1 << 16;
+
 /// How room is made for a mesh that fits in no arena ([`MeshRanges::growth`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
@@ -285,8 +290,9 @@ impl MeshRanges {
     /// grows by copy while the capacity it would grow to ([`Ranges::grown`]) stays within
     /// [`ARENA_COPY_LIMIT`] vertices and the caps ([`Growth::Copy`]); past that it stays as it is
     /// and a new arena starts beside it ([`Growth::New`]) with the larger of the mesh's own need
-    /// and the last one's capacity: nothing is copied and no mesh moves. The first arena starts
-    /// at [`ARENA_FLOOR`] or the mesh's need. `Err` when the mesh alone is past the caps.
+    /// and the last one's capacity, the caps as always: nothing is copied and no mesh moves. The
+    /// first arena starts at [`ARENA_FLOOR`] or the mesh's need. `Err` when the mesh alone is
+    /// past the caps.
     pub fn growth(
         &self,
         vertices: u32,
@@ -300,8 +306,8 @@ impl MeshRanges {
         }
         let Some((last_v, last_i)) = self.arenas.last() else {
             return Ok(Growth::New((
-                vertices.max(ARENA_FLOOR),
-                indices.max(ARENA_FLOOR),
+                vertices.max(ARENA_FLOOR).min(max_v),
+                indices.max(ARENA_FLOOR).min(max_i),
             )));
         };
         match self.grow(self.arenas.len() - 1, vertices, indices, [max_v, max_i]) {
@@ -322,8 +328,9 @@ impl MeshRanges {
     /// Arenas for a hint of `vertices` vertices and `indices` indices more
     /// (`Renderer::reserve_meshes`), the caps as `u64`: their indices, in order (none when the
     /// last arena's free room covers the request in both). Sized to the request, each at the
-    /// caps at most: a request beyond them is split evenly over as many arenas as they need.
-    /// Their capacities are set here; nothing is copied.
+    /// caps at most: a request beyond them is split evenly over as many arenas as they need, up
+    /// to [`RESERVE_ARENAS_MAX`] a call (what is past them finds room as any mesh does). Their
+    /// capacities are set here; nothing is copied.
     pub fn reserve(
         &mut self,
         vertices: u64,
@@ -337,7 +344,10 @@ impl MeshRanges {
         {
             return first..first;
         }
-        let count = vertices.div_ceil(max_v).max(indices.div_ceil(max_i));
+        let count = vertices
+            .div_ceil(max_v)
+            .max(indices.div_ceil(max_i))
+            .min(RESERVE_ARENAS_MAX);
         let (mut v, mut ix) = (vertices, indices);
         for left in (1..=count).rev() {
             let capacity = (
@@ -1385,6 +1395,16 @@ mod tests {
         assert_eq!(m.reserve(4000, 4000, caps), 6..7, "a cap exactly: one");
         assert_eq!(m.capacity(6), (4000, 4000));
         assert_eq!(m.reserve(8000, 4000, caps), 7..9, "two");
+        // An absurd request (a host's overflow): bounded, the rest left to the growth.
+        let arenas = m.reserve(u64::MAX, 0, caps);
+        assert_eq!(arenas.len() as u64, RESERVE_ARENAS_MAX);
+        assert_eq!(
+            arenas
+                .clone()
+                .map(|i| u64::from(m.capacity(i).0))
+                .sum::<u64>(),
+            RESERVE_ARENAS_MAX * caps[0]
+        );
         // The reserved arenas hand out like any other: a free range of an earlier one first.
         let p = m.alloc(3334, 2000).unwrap();
         assert_eq!(p.arena, 3);
