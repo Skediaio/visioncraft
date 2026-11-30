@@ -6631,9 +6631,7 @@ impl Renderer {
                 g2 = Some(g);
             }
             // The mesh's vertex, index and (terrain) weight buffers are the arena's: bound
-            // once per pass, and again only when another arena's mesh follows; a skinned draw
-            // takes the arena's skin stream in slot 3 as well (the plain pipelines have no slot
-            // 3, so what is bound there is never read).
+            // once per pass, and again only when another arena's mesh follows.
             if let Some(m) = d.mesh
                 && mesh != Some(m)
             {
@@ -6647,14 +6645,22 @@ impl Renderer {
                     arena = Some(m.arena);
                     skin = false;
                 }
-                if d.pipe.is_skinned() && !skin {
-                    let Some(stream) = &a.skin else {
-                        return false;
-                    };
-                    pass.set_vertex_buffer(3, stream.slice(..));
-                    skin = true;
-                }
                 mesh = Some(m);
+            }
+            // A skinned draw takes its arena's skin stream in slot 3, bound on its own and not
+            // with the mesh: a plain draw of the same mesh right before it (the same mesh as
+            // another item, in the bind pose) leaves the mesh bound, and the skinned pipeline
+            // drew with the slot unset (wgpu refuses the draw). The plain pipelines have no slot
+            // 3, so what is bound there is never read by them.
+            if d.pipe.is_skinned() && !skin {
+                let stream = arena
+                    .and_then(|a| self.arenas.get(a as usize))
+                    .and_then(|a| a.skin.as_ref());
+                let Some(stream) = stream else {
+                    return false;
+                };
+                pass.set_vertex_buffer(3, stream.slice(..));
+                skin = true;
             }
             if src != Some(d.src) {
                 let buffer = match d.src {
