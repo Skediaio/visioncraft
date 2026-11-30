@@ -510,6 +510,93 @@ impl Sampler {
     }
 }
 
+// ---- skins ----
+
+/// What a skinned mesh is bound to (glTF 2.0, "Skins"): its joints, nodes of a [`Rig`], and
+/// per joint the inverse bind matrix that brings a vertex of the mesh from its bind space into
+/// the joint's space at the bind pose.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Skin {
+    /// The joints, each a node of the rig (an index into its `rest`).
+    pub joints: Vec<usize>,
+    /// Per joint, its inverse bind matrix (column-major): the identity where the file has none.
+    pub inverse_bind: Vec<Matrix>,
+}
+
+impl Skin {
+    pub fn len(&self) -> usize {
+        self.joints.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.joints.is_empty()
+    }
+}
+
+/// A point through a matrix (column-major, affine: its last row 0, 0, 0, 1).
+pub fn transform_point(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|r| m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r])
+}
+
+/// The joint palette of a skinned mesh at a pose (glTF 2.0, "Skins"), [`palette`] into `out`,
+/// which is filled afresh: no new allocation once it has its length.
+///
+/// Per joint `j` of `skin`: `inverse(mesh_node) * global(j) * inverse_bind[j]`, where `global(j)`
+/// is the joint's matrix in model space at the pose and `inverse_bind[j]` brings a vertex of the
+/// mesh (its bind space) into the joint's space. The palette is in the space of `mesh_node`,
+/// whose inverse is given: the mesh is drawn with that node's transform as its instance matrix,
+/// so a vertex goes to `mesh_node * sum_k w_k * palette[j_k] * v`, which is the glTF rule with
+/// the node's transform kept apart (it cancels: the node's own transform moves nothing).
+pub fn palette_into(
+    mesh_node_inverse: &Matrix,
+    skin: &Skin,
+    global: impl Fn(usize) -> Matrix,
+    out: &mut Vec<Matrix>,
+) {
+    out.clear();
+    for (j, bind) in skin.inverse_bind.iter().enumerate() {
+        out.push(mul(mesh_node_inverse, &mul(&global(j), bind)));
+    }
+}
+
+/// [`palette_into`] in a new vector: the joint palette of `skin` at a pose.
+pub fn palette(
+    mesh_node_inverse: &Matrix,
+    skin: &Skin,
+    global: impl Fn(usize) -> Matrix,
+) -> Vec<Matrix> {
+    let mut out = Vec::with_capacity(skin.len());
+    palette_into(mesh_node_inverse, skin, global, &mut out);
+    out
+}
+
+/// A vertex of a skinned mesh through its palette, as the renderer draws it: the blend of the
+/// vertex through each of its joints' matrices, weighted and normalised to sum to 1 (the
+/// renderer rounds the weights to 16-bit fixed point first). A vertex whose weights are all 0
+/// is moved by joint 0 of the palette alone.
+pub fn skinned(palette: &[Matrix], joints: &[u16; 4], weights: &[f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let sum: f32 = weights.iter().map(|w| w.max(0.0)).sum();
+    let (joints, weights, sum) = if sum == 0.0 {
+        ([0; 4], [1.0, 0.0, 0.0, 0.0], 1.0)
+    } else {
+        (*joints, *weights, sum)
+    };
+    let mut out = [0.0; 3];
+    for (k, &j) in joints.iter().enumerate() {
+        let w = weights[k].max(0.0) / sum;
+        if w == 0.0 {
+            continue;
+        }
+        if let Some(m) = palette.get(j as usize) {
+            let p = transform_point(m, v);
+            for c in 0..3 {
+                out[c] += w * p[c];
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
