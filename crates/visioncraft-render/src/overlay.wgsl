@@ -34,15 +34,17 @@ fn vs_main(s: Segment, @builtin(vertex_index) vi: u32, @builtin(instance_index) 
     var ca = g.view_proj * vec4<f32>(s.a_pos, 1.0);
     var cb = g.view_proj * vec4<f32>(s.b_pos, 1.0);
     var out: Out;
-    // Clip against the near plane (z = 0 in WebGPU clip space).
-    if ca.z < 0.0 && cb.z < 0.0 {
+    // Clip against the near plane (z = 0 in WebGPU clip space, z = w in a reversed buffer).
+    let sa = in_front_of_near(ca);
+    let sb = in_front_of_near(cb);
+    if sa < 0.0 && sb < 0.0 {
         out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); // outside: degenerate
         return out;
     }
-    if ca.z < 0.0 {
-        ca = mix(ca, cb, ca.z / (ca.z - cb.z));
-    } else if cb.z < 0.0 {
-        cb = mix(cb, ca, cb.z / (cb.z - ca.z));
+    if sa < 0.0 {
+        ca = mix(ca, cb, sa / (sa - sb));
+    } else if sb < 0.0 {
+        cb = mix(cb, ca, sb / (sb - sa));
     }
     let pa = to_pixels(ca);
     let pb = to_pixels(cb);

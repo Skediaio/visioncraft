@@ -615,10 +615,11 @@ impl GrassGpu {
                     },
                     buffers: &buffers,
                     target: forward.then_some(crate::HDR.into()),
+                    // The depth pre-pass's write, and the forward pass's test over it.
                     depth: Some(if forward {
-                        depth_state(false, wgpu::CompareFunction::LessEqual, Default::default())
+                        depth_state(false, crate::NEARER_OR_EQUAL, Default::default())
                     } else {
-                        depth_state(true, wgpu::CompareFunction::Less, Default::default())
+                        depth_state(true, crate::NEARER, Default::default())
                     }),
                     cull: None,
                     samples,

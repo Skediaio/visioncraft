@@ -367,6 +367,8 @@ struct Cascade {
 fn vs_shadow(v: DepthIn) -> DepthOut {
     var out: DepthOut;
     let world = animated_world(v.position, v.wind, model(v.m0, v.m1, v.m2, v.m3), cascade.flags.x > 0.5);
+    // Standard Z: the shadow maps are orthographic, cleared to 1.0 and tested with `Less`
+    // (lib.rs `SHADOW_CLEAR`), whatever the camera's depth buffer does.
     out.clip = cascade.view_proj * vec4<f32>(world, 1.0);
     out.uv = v.uv;
     out.world = world;
@@ -759,7 +761,8 @@ fn cascade_shadow(c: u32, world: vec3<f32>, n: vec3<f32>, nol: f32) -> f32 {
         let a1 = vec3<f32>(light_vp[0].y, light_vp[1].y, light_vp[2].y);
         let a2 = vec3<f32>(light_vp[0].z, light_vp[1].z, light_vp[2].z);
         // The depth row: a metre along the light is `dz_per_m` of depth (glam `orthographic_rh`:
-        // depth 0 at the near plane, growing away from the light).
+        // depth 0 at the near plane, growing away from the light; the shadow maps are standard Z
+        // always, whatever the camera's buffer is).
         let dz_per_m = length(a2);
         let plane_n = vec3<f32>(
             dot(a0, n) / dot(a0, a0),
@@ -1945,6 +1948,7 @@ fn snow_top_texel(z0: f32, z1: f32, uv: vec2<f32>, offset: vec2<i32>) -> f32 {
     let d = textureLoad(shadow_map, t, i32(g.snow.y), 0);
     // Nothing drawn there (open sea beyond the terrain): unknown, not a floor at the map's far
     // plane (the sea took that for a shallow bed, a dark disc round the eye far out at sea).
+    // The snow cover map is standard Z (cleared to 1.0), whatever the camera's buffer is.
     if d >= 0.99999 {
         return -1e9;
     }
@@ -2221,9 +2225,10 @@ const GROUND_RINGS: u32 = 80u;
 const GROUND_SEGMENTS: u32 = 192u;
 const GROUND_GROWTH: f32 = 1.15359; // 0.5 m * 1.15359^79 = 40 km
 const GROUND_FACE: u32 = 0xfffffffeu;
-// Behind the sea's far rings (sea.wgsl SEA_DEPTH, 0.999999): at the same depth the two fought
-// near the horizon, rows of ground showing through the far sea as pale flecks.
-const GROUND_DEPTH: f32 = 0.9999995;
+// Behind the sea's far rings (sea.wgsl `SEA_GAP`, 17 x 2^-24 short of the far plane): at the same
+// depth the two fought near the horizon, rows of ground showing through the far sea as pale
+// flecks. This is 2^-21 short of it, whichever way round the buffer is.
+const GROUND_GAP: f32 = 4.76837158203125e-7;
 const EYE_SLOPE_NEAR: f32 = 1.7 / 40.0; // where the horizon fade begins
 
 // Whether the ground's cell (`ring`, `seg`) may lie within reach of the sky volume's lookup
@@ -2275,7 +2280,7 @@ fn vs_ground(@builtin(vertex_index) vi: u32) -> Varying {
     let sx = surround_height(xz + vec2<f32>(e, 0.0), kind) - h;
     let sz = surround_height(xz + vec2<f32>(0.0, e), kind) - h;
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
-    out.clip.z = out.clip.w * GROUND_DEPTH;
+    out.clip.z = out.clip.w * before_far(GROUND_GAP);
     out.world = world;
     out.normal = normalize(vec3<f32>(-sx, e, -sz));
     out.face = GROUND_FACE;

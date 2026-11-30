@@ -393,8 +393,10 @@ impl SeaPipelines {
                 "vs_sea",
                 "fs_sea",
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-                wgpu::CompareFunction::LessEqual,
+                crate::NEARER_OR_EQUAL,
             ),
+            // The wet band (a full-screen quad at the near plane, wet.wgsl `vs_sea_wet`)
+            // tests nothing and writes no depth: `Always` in either direction.
             wet: make(
                 "sea wet band",
                 "vs_sea_wet",

@@ -344,6 +344,8 @@ impl Workload {
                 targets: &[Some(FORMAT.into())],
             }),
             primitive: Default::default(),
+            // Standard Z, cleared to 1.0: a calibration scene of its own (hardware.rs), which
+            // measures the adapter and must not change with the camera's depth buffer.
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
@@ -451,6 +453,7 @@ impl Workload {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
+                    // Standard Z, cleared to 1.0: the calibration's own depth buffer.
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,

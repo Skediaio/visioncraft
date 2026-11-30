@@ -152,7 +152,7 @@ fn fs_rain(@builtin(position) frag: vec4<f32>) -> RainOut {
     let rain = g.wet.y;
     if rain <= 0.0 || is_ortho() {
         discard;
-        return RainOut(vec4<f32>(0.0), 1.0);
+        return RainOut(vec4<f32>(0.0), FAR_DEPTH);
     }
     var depths = array<f32, 5>(1.6, 3.2, 6.5, 13.0, 26.0);
     // Near layers are sparse, far ones dense, so the rain thickens into the distance.
@@ -225,5 +225,5 @@ fn fs_rain(@builtin(position) frag: vec4<f32>) -> RainOut {
         return RainOut(vec4<f32>(radiance * alpha, alpha), clip.z / clip.w);
     }
     discard;
-    return RainOut(vec4<f32>(0.0), 1.0);
+    return RainOut(vec4<f32>(0.0), FAR_DEPTH);
 }

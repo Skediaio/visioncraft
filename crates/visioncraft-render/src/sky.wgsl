@@ -367,7 +367,10 @@ struct SkyOut {
 
 @vertex
 fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
-    return SkyOut(fullscreen(i));
+    // On the far plane: the depth test leaves the sky wherever something nearer was drawn.
+    var c = fullscreen(i);
+    c.z = FAR_DEPTH;
+    return SkyOut(c);
 }
 
 @fragment
