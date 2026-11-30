@@ -139,7 +139,8 @@ const MSAA_SAMPLES: u32 = 4;
 /// Uniform slot size: WebGPU's default `minUniformBufferOffsetAlignment`.
 const SLOT: u64 = 256;
 const VERTEX_STRIDE: u64 = 44; // position, normal, face id, uv, wind
-const MATERIAL_SIZE: u64 = 112;
+/// A row of the material table: scene.wgsl `Material`, eight vectors.
+const MATERIAL_SIZE: u64 = 128;
 const CASCADE_SIZE: u64 = 80;
 const AO_RADIUS: f32 = 0.6; // metres
 /// Staging chunk of the upload belt: a streamed step (256 KB a frame) with row padding fits.
@@ -514,7 +515,8 @@ pub enum Surface {
 ///
 /// Maps: base colour (sRGB, alpha used by cutout/blend), normal (tangent
 /// space, OpenGL convention: green up), packed occlusion-roughness-metallic
-/// (glTF: R = AO, G = roughness, B = metallic), and separate roughness,
+/// (R = AO, G = roughness, B = metallic; glTF's `metallicRoughnessTexture` is the
+/// same map with R undefined, see `orm_ao`), and separate roughness,
 /// metallic and AO maps (their red channel), as MaterialCraft and ambientCG
 /// deliver them. Separate and packed maps are sampled separately and
 /// multiplied (each absent map is a neutral 1), not packed on upload.
@@ -531,6 +533,14 @@ pub struct Material {
     pub roughness_map: Option<TextureId>,
     pub metallic_map: Option<TextureId>,
     pub occlusion_map: Option<TextureId>,
+    /// The packed `orm_map`'s red channel is ambient occlusion (MaterialCraft's, ambientCG's and
+    /// TextureCraft's packed maps carry a real one), so it shades with it. Off for a glTF
+    /// `metallicRoughnessTexture` without an `occlusionTexture` on the same image: glTF leaves
+    /// that channel undefined, and an exporter may fill it with 0 or 1.
+    pub orm_ao: bool,
+    /// Ambient occlusion strength, 0..1, as glTF applies `occlusionTexture.strength`: the maps'
+    /// occlusion `o` shades as `1 + strength * (o - 1)`. 1: as authored.
+    pub occlusion_strength: f32,
     /// Height map (red, white = top) for parallax occlusion and self-shadowing. It shares the
     /// occlusion map's binding (the forward stage is at the 16 sampled textures WebGPU
     /// guarantees), so it is used only when `occlusion_map` is absent: a packed `orm_map`
@@ -588,6 +598,8 @@ impl Default for Material {
             roughness_map: None,
             metallic_map: None,
             occlusion_map: None,
+            orm_ao: true,
+            occlusion_strength: 1.0,
             height_map: None,
             parallax_depth_m: 0.0,
             emissive: [0.0; 3],
@@ -8699,6 +8711,12 @@ fn material_bytes(material: &Material, bits: u32) -> Vec<u8> {
         material.puddles as u32 as f32,
     ]);
     b.floats(&material.aging.map(|k| k.clamp(0.0, 1.0)));
+    b.floats(&[
+        material.occlusion_strength.clamp(0.0, 1.0),
+        material.orm_ao as u32 as f32,
+        0.0,
+        0.0,
+    ]);
     debug_assert_eq!(b.0.len() as u64, MATERIAL_SIZE);
     b.0
 }
@@ -12907,6 +12925,57 @@ mod tests {
         );
     }
 
+    /// The material uniform's eighth vector (scene.wgsl `Material.occlusion`): the occlusion
+    /// strength, and whether the packed map's red channel is occlusion. A material's defaults are
+    /// the shading of before (as authored, the red channel read); an out-of-range strength is
+    /// clamped, never negative (that would brighten) nor above 1 (that would extrapolate).
+    #[test]
+    fn the_occlusion_strength_and_the_orm_red_flag_are_packed_last() {
+        let packed = |m: &Material| {
+            let b = material_bytes(m, 0);
+            assert_eq!(b.len(), 128, "seven vectors before, this one last");
+            std::array::from_fn::<f32, 4, _>(|i| {
+                let at = MATERIAL_SIZE as usize - 16 + i * 4;
+                f32::from_le_bytes(b[at..at + 4].try_into().expect("f32"))
+            })
+        };
+        assert_eq!(packed(&Material::default()), [1.0, 1.0, 0.0, 0.0]);
+        let gltf = Material {
+            orm_ao: false,
+            occlusion_strength: 0.6,
+            ..Default::default()
+        };
+        assert_eq!(packed(&gltf), [0.6, 0.0, 0.0, 0.0]);
+        let high = Material {
+            occlusion_strength: 7.0,
+            ..Default::default()
+        };
+        assert_eq!(packed(&high)[0], 1.0);
+        let low = Material {
+            occlusion_strength: -1.0,
+            ..Default::default()
+        };
+        assert_eq!(packed(&low)[0], 0.0);
+    }
+
+    /// `surface` shades the occlusion maps as glTF does: with the strength, and the packed map's
+    /// red channel only when the material says it is occlusion. A strength of 1 keeps the product
+    /// of before (`orm.r * ao_map`), so every library, 3dcraft, flora and terrain material keeps
+    /// its pixels; `mix` or `1 + (o - 1)` would not, bit for bit.
+    #[test]
+    fn surface_applies_the_occlusion_strength_and_the_orm_red_flag() {
+        let surface = wgsl_fn(include_str!("scene.wgsl"), "fn surface(");
+        for code in [
+            "if ((bits & 4u) != 0u && material.occlusion.y != 0.0) {",
+            "if (strength == 1.0) {",
+            "s.ao = orm_ao * ao_map;",
+            "1.0 + strength * (orm_ao - 1.0)",
+            "1.0 + strength * (ao_map - 1.0)",
+        ] {
+            assert!(surface.contains(code), "{code}\n{surface}");
+        }
+    }
+
     #[test]
     fn shaders_validate() {
         assert!(COMMON.contains(FAST_SHADING_LINE));
@@ -13240,18 +13309,21 @@ mod tests {
             16384,
             "twice the old capacity, rounded up"
         );
-        // A limit of 2^31 - 1 bytes holds 19 173 952 rows; their bytes rounded up are 2^31.
+        // A limit of 2^31 - 1 bytes holds 16 777 215 rows of 128 bytes; their bytes rounded up
+        // are 2^31.
+        let full = u32::try_from(((1u64 << 31) - 1) / MATERIAL_SIZE).expect("rows");
+        assert_eq!(full, 16_777_215);
         assert_eq!(
-            table_size(19_173_952, 64, (1u64 << 31) - 1),
+            table_size(full, 64, (1u64 << 31) - 1),
             (1u64 << 31) - 1,
             "the rounding up stays under the limit"
         );
         for limit in [
-            112 * 1000 + 7,
+            MATERIAL_SIZE * 1000 + 7,
             1 << 27,
             (1u64 << 31) - 1,
-            112 * 4096,
-            112u64 * 3000 - 1,
+            MATERIAL_SIZE * 4096,
+            MATERIAL_SIZE * 3000 - 1,
         ] {
             let last = (limit / MATERIAL_SIZE) as u32;
             let mut samples = vec![1, 2, 63, 64, 65, 100, 146, 147, 999, 1000];
