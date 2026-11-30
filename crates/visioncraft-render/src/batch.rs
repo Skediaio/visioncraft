@@ -247,9 +247,15 @@ impl MeshRanges {
 
 /// Bytes of a terrain chunk's layer weights per vertex (eight u8, vertex slot 2).
 pub const WEIGHT_BYTES: u64 = 8;
+/// Bytes of a skinned vertex's joints and weights (four u16 each, vertex slot 3 of the skinned
+/// pipelines: `lib.rs` `skin_layout`).
+pub const SKIN_BYTES: u64 = 16;
+/// Bytes of one joint matrix of a palette ([`PalettePool`]).
+pub const JOINT_BYTES: u64 = 64;
 
 /// One vertex buffer and one index buffer for many meshes: an arena of [`MeshRanges`], with a
-/// buffer of layer weights for the terrain chunks among them.
+/// buffer of layer weights for the terrain chunks among them, and one of skin data for the
+/// skinned meshes among them.
 pub struct MeshArena {
     pub vertices: wgpu::Buffer,
     pub indices: wgpu::Buffer,
@@ -257,6 +263,11 @@ pub struct MeshArena {
     /// index (zero for every other mesh): the fetch of vertex slot 2 follows the same vertex
     /// index as the others, so they cannot live in a buffer of the chunk's own.
     pub weights: wgpu::Buffer,
+    /// A skinned mesh's joints and weights, [`SKIN_BYTES`] per vertex of `vertices` at the
+    /// vertex's own index, as the weights. Made (`ensure_skin`) when the first skinned mesh is
+    /// placed here: an arena without one costs nothing, and a full one would cost 16 bytes a
+    /// vertex, a third of its vertex buffer's 44.
+    pub skin: Option<wgpu::Buffer>,
     /// Bytes of one vertex.
     stride: u64,
     /// Vertices and indices the buffers hold.
@@ -285,8 +296,31 @@ impl MeshArena {
                 u64::from(capacity.0) * WEIGHT_BYTES,
                 wgpu::BufferUsages::VERTEX,
             ),
+            skin: None,
             stride,
             capacity,
+        }
+    }
+
+    /// The arena's skin buffer, made when it has none (for the `capacity` vertices it holds).
+    pub fn ensure_skin(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
+        self.skin.get_or_insert_with(|| {
+            arena_buffer(
+                device,
+                "skin arena",
+                u64::from(self.capacity.0) * SKIN_BYTES,
+                wgpu::BufferUsages::VERTEX,
+            )
+        })
+    }
+
+    /// The joints and weights of the vertices `first..` of the arena get `bytes`
+    /// ([`SKIN_BYTES`] each).
+    pub fn write_skin(&self, queue: &wgpu::Queue, first: u32, bytes: &[u8]) {
+        if let Some(skin) = &self.skin
+            && !bytes.is_empty()
+        {
+            queue.write_buffer(skin, u64::from(first) * SKIN_BYTES, bytes);
         }
     }
 
@@ -303,9 +337,19 @@ impl MeshArena {
         std::mem::swap(&mut grown.vertices, &mut self.vertices);
         std::mem::swap(&mut grown.indices, &mut self.indices);
         std::mem::swap(&mut grown.weights, &mut self.weights);
+        std::mem::swap(&mut grown.skin, &mut self.skin);
         encoder.copy_buffer_to_buffer(&grown.vertices, 0, &self.vertices, 0, grown.vertices.size());
         encoder.copy_buffer_to_buffer(&grown.indices, 0, &self.indices, 0, grown.indices.size());
         encoder.copy_buffer_to_buffer(&grown.weights, 0, &self.weights, 0, grown.weights.size());
+        if let Some(skin) = &grown.skin {
+            encoder.copy_buffer_to_buffer(
+                skin,
+                0,
+                self.skin.as_ref().expect("swapped"),
+                0,
+                skin.size(),
+            );
+        }
         self.capacity = capacity;
     }
 
@@ -373,6 +417,31 @@ impl InstancePool {
         self.buffer = pool_buffer(device, capacity);
         self.ranges = Ranges::new(capacity);
         self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// One buffer for the joint palettes of every skinned item's instances (lib.rs
+/// `Renderer::add_skinned_item`, `Item::palette`), read in the vertex stage (common.wgsl
+/// `palettes`): a skinned instance's `m3.w` names the first of its matrices. Handed out in
+/// ranges like [`InstancePool`]; each item holds its palettes on the CPU too, so when lib.rs
+/// grows the buffer every range is handed out again and written anew.
+pub struct PalettePool {
+    pub buffer: wgpu::Buffer,
+    pub ranges: Ranges,
+}
+
+impl PalettePool {
+    /// The buffer for `capacity` matrices, and none handed out.
+    pub fn new(device: &wgpu::Device, capacity: u32) -> Self {
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("joint palettes"),
+                size: u64::from(capacity.max(1)) * JOINT_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            ranges: Ranges::new(capacity),
+        }
     }
 }
 
