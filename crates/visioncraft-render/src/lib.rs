@@ -2137,6 +2137,11 @@ pub struct Renderer {
     /// `max_buffer_size`, then one more (`batch::MeshRanges` says which mesh lies where).
     arenas: Vec<batch::MeshArena>,
     mesh_ranges: batch::MeshRanges,
+    /// Buffer binds of the arenas in `record` since the renderer was made: four per arena a pass
+    /// binds (three vertex slots and the indices) and one per skin stream. Tests and the bench
+    /// read what several arenas cost a frame.
+    #[cfg(test)]
+    arena_binds: Cell<u32>,
     meshes: Vec<Option<GpuMesh>>,
     /// Every material's parameters (`scene.wgsl` `materials`): row 0 the endless ground's own,
     /// row `id + 1` each material. Grown like the arenas (every texture set's bind group is made
@@ -2585,6 +2590,8 @@ impl Renderer {
                 .features()
                 .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             arenas: Vec::new(),
+            #[cfg(test)]
+            arena_binds: Cell::new(0),
             mesh_ranges: batch::MeshRanges::default(),
             meshes: Vec::new(),
             material_table,
@@ -6887,6 +6894,8 @@ impl Renderer {
                     pass.set_vertex_buffer(0, a.vertices.slice(..));
                     pass.set_index_buffer(a.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.set_vertex_buffer(2, a.weights.slice(..));
+                    #[cfg(test)]
+                    self.arena_binds.set(self.arena_binds.get() + 4);
                     arena = Some(m.arena);
                     skin = false;
                 }
@@ -6905,6 +6914,8 @@ impl Renderer {
                     return false;
                 };
                 pass.set_vertex_buffer(3, stream.slice(..));
+                #[cfg(test)]
+                self.arena_binds.set(self.arena_binds.get() + 1);
                 skin = true;
             }
             if src != Some(d.src) {
@@ -15527,6 +15538,282 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         frame(&device, &queue, &mut r);
         let posed = snap(&mut r, &device, &queue, "grow-posed");
         assert_other_picture(&after, &posed, "and the arm still poses");
+    }
+
+    /// A camera that sees a field of tiles `wide` along x and `deep` along z from above, the
+    /// whole of it in the 64x36 picture, and nothing else in the scene.
+    fn field_camera(r: &mut Renderer, wide: u32, deep: u32) {
+        r.resize(64, 36);
+        r.set_quality(Quality::LOW);
+        r.set_ground(None);
+        let (cx, cz) = (wide as f32 * 0.5, deep as f32 * 0.5);
+        let half = wide as f32 * 0.5;
+        let eye = Vec3::new(cx, 50.0, cz);
+        let view = Mat4::look_at_rh(eye, Vec3::new(cx, 0.0, cz), Vec3::X);
+        // x is the picture's up, z its right.
+        let proj = Mat4::orthographic_rh(
+            cz - half * 36.0 / 64.0,
+            cz + half * 36.0 / 64.0,
+            cx - half,
+            cx + half,
+            0.1,
+            100.0,
+        );
+        r.set_camera(view, proj, eye);
+    }
+
+    /// `meshes` meshes of `tiles` one-metre ground tiles each (four vertices and six indices a
+    /// tile), one row a mesh along x, one item of one instance each: every mesh has pixels of
+    /// its own in the field camera's picture.
+    fn tile_field(r: &mut Renderer, meshes: u32, tiles: u32) -> Vec<(MeshId, ItemId)> {
+        let material = r.add_material(&Material::default());
+        let mut made = Vec::new();
+        for k in 0..meshes {
+            let mut m = demo::MeshData::default();
+            for i in 0..tiles {
+                let (x, z) = (i as f32, k as f32);
+                m.add_quad(
+                    [
+                        Vec3::new(x, 0.0, z),
+                        Vec3::new(x, 0.0, z + 1.0),
+                        Vec3::new(x + 1.0, 0.0, z + 1.0),
+                        Vec3::new(x + 1.0, 0.0, z),
+                    ],
+                    [[0.0; 2]; 4],
+                );
+            }
+            let mesh = r.add_mesh(&m.mesh()).expect("mesh");
+            made.push((mesh, r.add_item(mesh, material, &[Mat4::IDENTITY])));
+        }
+        made
+    }
+
+    /// The draws, the calls and the triangles `stats` counts for a pass.
+    fn pass_of(stats: &RenderStats, key: &str) -> (u32, u32, u64) {
+        let get =
+            |v: &Vec<(&'static str, u32)>| v.iter().find(|(l, _)| *l == key).map_or(0, |(_, n)| *n);
+        (
+            get(&stats.pass_draws),
+            get(&stats.pass_calls),
+            stats
+                .pass_triangles
+                .iter()
+                .find(|(l, _)| *l == key)
+                .map_or(0, |(_, n)| *n),
+        )
+    }
+
+    /// The arenas' capacities, and the bytes their buffers hold.
+    fn arena_state(r: &Renderer) -> (Vec<(u32, u32)>, u64) {
+        (
+            (0..r.mesh_ranges.len())
+                .map(|i| r.mesh_ranges.capacity(i))
+                .collect(),
+            r.arenas.iter().map(batch::MeshArena::bytes).sum(),
+        )
+    }
+
+    /// Meshes for three times `batch::ARENA_COPY_LIMIT` vertices start further arenas instead of
+    /// growing the first one by copy: the uploads copy no more than the growths within the
+    /// limit, every mesh still draws, and the picture is the one of the same meshes in a single
+    /// arena (`reserve_meshes` first), which is what the growth by copy drew before. (Before:
+    /// one arena doubled up to 8 Mi vertices, copying its buffers whole at every doubling.)
+    #[test]
+    fn meshes_past_the_copy_limit_start_a_further_arena_instead_of_copying() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        // 384 meshes of 4 096 tiles: 16 384 vertices and 24 576 indices each, so the limit
+        // holds exactly 128 meshes and the field is three arenas' worth.
+        let (meshes, tiles) = (384u32, 4096u32);
+        assert_eq!(meshes * tiles * 4, 3 * batch::ARENA_COPY_LIMIT);
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        field_camera(&mut r, tiles, meshes);
+        let before = batch::copied_bytes();
+        let made = tile_field(&mut r, meshes, tiles);
+        let copied = batch::copied_bytes() - before;
+        let (arenas, bytes) = arena_state(&r);
+        eprintln!(
+            "arenas {arenas:?} ({bytes} bytes), {copied} bytes copied, the device's largest buffer {}",
+            device.limits().max_buffer_size
+        );
+        let picture = settled(&mut r, &device, &queue, "limit-plain");
+        let stats = r.stats();
+        let (draws, calls, triangles) = pass_of(&stats, "forward");
+        eprintln!(
+            "forward: {draws} draws in {calls} calls, {triangles} triangles, {} arena binds a frame",
+            r.arena_binds.get()
+        );
+        // Every growth by copy ends within the limit, so all of them together copy less than
+        // the vertex and weight buffers of every size up to it (a geometric sum) and twice as
+        // many index bytes: the limit's 60 bytes a vertex. The growth to four times the limit
+        // alone copies more.
+        let budget = u64::from(batch::ARENA_COPY_LIMIT) * (VERTEX_STRIDE + batch::WEIGHT_BYTES + 8);
+        assert!(
+            copied <= budget,
+            "{copied} bytes copied for 3 x the limit in vertices, the budget {budget}"
+        );
+        assert!(arenas.len() >= 3, "arenas {arenas:?}");
+        assert!(
+            arenas.iter().all(|(v, _)| *v <= batch::ARENA_COPY_LIMIT),
+            "no arena grows past the limit: {arenas:?}"
+        );
+        assert_eq!(draws, meshes, "every mesh draws once");
+        assert_eq!(triangles, u64::from(meshes) * u64::from(tiles) * 2);
+        assert_eq!(made.len(), meshes as usize);
+    }
+
+    /// GameCraft's town as the renderer gets it: 300 roads of 8 km x 6 m, a quad every 4 m, in
+    /// chunks of 100 quads (6 000 meshes of 400 vertices and 600 indices), and 50 000 houses of
+    /// five boxes (120 vertices, 180 indices) on a 224 x 224 grid of 16 m cells, the roads along
+    /// x every 12 m. Roads first, then houses: 8.4 Mi vertices and 12.6 Mi indices.
+    fn town_meshes() -> Vec<demo::MeshData> {
+        let road_tile = |m: &mut demo::MeshData, x: f32, z: f32| {
+            m.add_quad(
+                [
+                    Vec3::new(x, 0.0, z),
+                    Vec3::new(x, 0.0, z + 6.0),
+                    Vec3::new(x + 4.0, 0.0, z + 6.0),
+                    Vec3::new(x + 4.0, 0.0, z),
+                ],
+                [[0.0; 2]; 4],
+            );
+        };
+        let mut out = Vec::new();
+        for road in 0..300u32 {
+            let z = -1800.0 + road as f32 * 12.0;
+            for chunk in 0..20u32 {
+                let mut m = demo::MeshData::default();
+                let x0 = -4000.0 + chunk as f32 * 400.0;
+                for q in 0..100u32 {
+                    road_tile(&mut m, x0 + q as f32 * 4.0, z);
+                }
+                out.push(m);
+            }
+        }
+        for h in 0..50_000u32 {
+            let (i, j) = (h % 224, h / 224);
+            let (x, z) = (-1792.0 + i as f32 * 16.0, -1792.0 + j as f32 * 16.0);
+            let mut m = demo::MeshData::default();
+            m.add_box(Vec3::new(x, 0.0, z), Vec3::new(x + 8.0, 0.3, z + 8.0));
+            m.add_box(
+                Vec3::new(x + 0.5, 0.3, z + 0.5),
+                Vec3::new(x + 7.5, 4.0, z + 7.5),
+            );
+            m.add_box(
+                Vec3::new(x - 0.5, 4.0, z - 0.5),
+                Vec3::new(x + 8.5, 4.4, z + 8.5),
+            );
+            m.add_box(
+                Vec3::new(x + 1.0, 4.4, z + 1.0),
+                Vec3::new(x + 7.0, 7.0, z + 7.0),
+            );
+            m.add_box(
+                Vec3::new(x + 3.0, 7.0, z + 3.0),
+                Vec3::new(x + 5.0, 9.0, z + 5.0),
+            );
+            out.push(m);
+        }
+        out
+    }
+
+    /// A small world: 2 000 meshes of one box, in a field of 200 x 160 m.
+    fn small_meshes() -> Vec<demo::MeshData> {
+        (0..2000u32)
+            .map(|k| {
+                let (x, z) = ((k % 50) as f32 * 4.0, (k / 50) as f32 * 4.0);
+                let mut m = demo::MeshData::default();
+                m.add_box(
+                    Vec3::new(x, 0.0, z),
+                    Vec3::new(x + 1.0, 1.0 + (k % 7) as f32 * 0.2, z + 1.0),
+                );
+                m
+            })
+            .collect()
+    }
+
+    /// A renderer with `meshes` uploaded and nothing else: how long the uploads took (to the
+    /// queue's last copy done), what the growths copied, the arenas and their bytes.
+    fn upload_bench(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        meshes: &[demo::MeshData],
+    ) -> (Renderer, f64, u64, Vec<(u32, u32)>, u64) {
+        let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let before = batch::copied_bytes();
+        let start = std::time::Instant::now();
+        for m in meshes {
+            r.add_mesh(&m.mesh()).expect("mesh");
+        }
+        queue.submit([]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let secs = start.elapsed().as_secs_f64();
+        let (arenas, bytes) = arena_state(&r);
+        (r, secs, batch::copied_bytes() - before, arenas, bytes)
+    }
+
+    /// One item per mesh of `r` and a camera `extent` metres each way that sees them all; the
+    /// second frame's draws, calls and arena binds.
+    fn frame_bench(r: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, extent: f32) {
+        let material = r.add_material(&Material::default());
+        for i in 0..r.meshes.len() {
+            r.add_item(MeshId(i as u32), material, &[Mat4::IDENTITY]);
+        }
+        r.resize(64, 36);
+        r.set_quality(Quality::LOW);
+        r.set_ground(None);
+        let eye = Vec3::new(0.0, 2000.0, 0.0);
+        let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::X);
+        let proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 0.1, 10_000.0);
+        r.set_camera(view, proj, eye);
+        frame(device, queue, r);
+        let binds = r.arena_binds.get();
+        frame(device, queue, r);
+        let stats = r.stats();
+        let calls: u32 = stats.pass_calls.iter().map(|(_, n)| n).sum();
+        eprintln!(
+            "frame: {} draws, {calls} calls, per pass {:?}; {} arena binds",
+            stats.draw_calls,
+            stats.pass_calls,
+            r.arena_binds.get() - binds
+        );
+    }
+
+    /// Not a test but a bench (ignored): the uploads of GameCraft's town (`town_meshes`) and of
+    /// a small world (`small_meshes`), three times each, then one frame with an item per mesh.
+    /// `cargo test -p visioncraft-render --lib -- --ignored bench_uploads --nocapture`.
+    #[test]
+    #[ignore = "a bench: it prints and asserts nothing"]
+    fn bench_uploads() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        eprintln!(
+            "the device's largest buffer: {} bytes",
+            device.limits().max_buffer_size
+        );
+        let town = town_meshes();
+        let (v, i) = town.iter().fold((0u64, 0u64), |(v, i), m| {
+            (v + m.positions.len() as u64, i + m.indices.len() as u64)
+        });
+        eprintln!("town: {} meshes, {v} vertices, {i} indices", town.len());
+        let small = small_meshes();
+        for (name, meshes) in [("small", &small[..]), ("town", &town[..])] {
+            let mut times = Vec::new();
+            for round in 0..3 {
+                let (_, secs, copied, arenas, bytes) = upload_bench(&device, &queue, meshes);
+                eprintln!(
+                    "bench {name} plain round {round}: upload {secs:.3} s, {copied} bytes copied, arenas {arenas:?}, {bytes} bytes"
+                );
+                times.push(secs);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("bench {name} plain: median {:.3} s ({times:.3?})", times[1]);
+        }
+        let (mut r, ..) = upload_bench(&device, &queue, &small);
+        eprintln!("bench small plain, a frame:");
+        frame_bench(&mut r, &device, &queue, 200.0);
+        let (mut r, ..) = upload_bench(&device, &queue, &town);
+        eprintln!("bench town plain, a frame:");
+        frame_bench(&mut r, &device, &queue, 4100.0);
     }
 
     /// One skinned mesh as a plain item (its bind pose) and as a skinned item, side by side:

@@ -152,6 +152,11 @@ pub struct Placement {
 /// small meshes does not regrow its buffers at every one).
 const ARENA_FLOOR: u32 = 1 << 16;
 
+/// The vertex capacity up to which an arena grows by copy: 2 Mi vertices, 88 MiB of vertex data
+/// at 44 bytes each, as much again for the indices and the layer weights.
+#[cfg(test)]
+pub const ARENA_COPY_LIMIT: u32 = 1 << 21;
+
 /// The ranges of every arena: its vertex ranges and its index ranges. A mesh takes a range of
 /// both in the same arena.
 #[derive(Default)]
@@ -235,6 +240,15 @@ impl MeshRanges {
         ))
     }
 
+    /// Arena `i`'s capacities, as its buffers were made with them.
+    #[cfg(test)]
+    pub fn capacity(&self, i: usize) -> (u32, u32) {
+        self.arenas
+            .get(i)
+            .map(|(v, ix)| (v.capacity(), ix.capacity()))
+            .unwrap_or_default()
+    }
+
     /// Arena `i`'s buffers were made with these capacities.
     pub fn set_capacity(&mut self, i: usize, vertices: u32, indices: u32) {
         let Some((v, ix)) = self.arenas.get_mut(i) else {
@@ -252,6 +266,19 @@ pub const WEIGHT_BYTES: u64 = 8;
 pub const SKIN_BYTES: u64 = 16;
 /// Bytes of one joint matrix of a palette ([`PalettePool`]).
 pub const JOINT_BYTES: u64 = 64;
+
+// What the arena growths (`MeshArena::grow`) copied on this thread so far: tests and the bench
+// read what a scene's uploads copied. Per thread, as the tests run in parallel.
+#[cfg(test)]
+thread_local! {
+    static COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes the arena growths ([`MeshArena::grow`]) copied on this thread so far.
+#[cfg(test)]
+pub fn copied_bytes() -> u64 {
+    COPIED.with(|c| c.get())
+}
 
 /// One vertex buffer and one index buffer for many meshes: an arena of [`MeshRanges`], with a
 /// buffer of layer weights for the terrain chunks among them, and one of skin data for the
@@ -314,6 +341,16 @@ impl MeshArena {
         })
     }
 
+    /// The bytes of the buffers the arena holds: vertices, indices, layer weights, and its
+    /// skin stream when it has one.
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.vertices.size()
+            + self.indices.size()
+            + self.weights.size()
+            + self.skin.as_ref().map_or(0, |s| s.size())
+    }
+
     /// The joints and weights of the vertices `first..` of the arena get `bytes`
     /// ([`SKIN_BYTES`] each).
     pub fn write_skin(&self, queue: &wgpu::Queue, first: u32, bytes: &[u8]) {
@@ -356,6 +393,18 @@ impl MeshArena {
             // without one would refuse the draw (`record`), or worse.
             _ => unreachable!("the skin stream comes along, or the arena never had one"),
         }
+        // What this growth copies: the old buffers whole (tests read what a scene's uploads
+        // copied, `copied_bytes`).
+        #[cfg(test)]
+        COPIED.with(|c| {
+            c.set(
+                c.get()
+                    + grown.vertices.size()
+                    + grown.indices.size()
+                    + grown.weights.size()
+                    + grown.skin.as_ref().map_or(0, |s| s.size()),
+            )
+        });
         self.capacity = capacity;
     }
 
