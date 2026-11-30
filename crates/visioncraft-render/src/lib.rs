@@ -4553,7 +4553,14 @@ impl Renderer {
     /// that gets its block here drew nothing until now: it is a mover (`moved`, so the maps its
     /// shadow falls in are made stale) and the bounds are made again (`bounds_dirty`).
     fn grow_palettes(&mut self, needed: u32) -> Result<(), String> {
-        let Some(capacity) = self.palettes.ranges.grown(needed, self.palette_limit) else {
+        // `grown` doubles the capacity, which can overshoot the limit; what is needed fits under
+        // it (`grown` checked), so the clamped capacity holds everything too.
+        let Some(capacity) = self
+            .palettes
+            .ranges
+            .grown(needed, self.palette_limit)
+            .map(|c| c.min(self.palette_limit))
+        else {
             return Err(format!(
                 "the joint palette pool is full: {needed} more matrices do not fit the {} a binding holds at most",
                 self.palette_limit
@@ -15346,5 +15353,45 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         let plain = r.add_item(mesh, material, &[a]);
         let error = r.set_skinned_instances(plain, &[a], &[&rest]).unwrap_err();
         assert!(error.contains("skinned item"), "{error}");
+    }
+
+    /// A pool that grows stays within what one binding may hold. `Ranges::grown` doubles the
+    /// capacity, which overshoots the limit even when what is needed fits under it: the device
+    /// would refuse the buffer (where the pool promises a clear error at the limit).
+    #[test]
+    fn a_palette_pool_grows_to_no_more_than_the_binding_limit() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        // A pool of four matrices that may hold six.
+        r.palettes = batch::PalettePool::new(&device, 4);
+        r.rebind_globals();
+        r.palette_limit = 6;
+        let material = r.add_material(&Material::default());
+        let mesh = r.add_mesh(&arm(true, 2).mesh()).expect("mesh");
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 2.0));
+        let a = r
+            .add_skinned_item(mesh, material, &[at(0.0), at(1.0)])
+            .expect("skinned item");
+        assert_eq!(r.palettes.ranges.used(), 4, "the pool is full");
+        // Two more matrices: the pool grows for them, to six and not to the doubled eight.
+        let b = r
+            .add_skinned_item(mesh, material, &[at(2.0)])
+            .expect("skinned item");
+        assert_eq!(
+            r.palettes.ranges.capacity(),
+            6,
+            "no further than the binding limit"
+        );
+        assert_eq!(r.palettes.buffer.size(), 6 * batch::JOINT_BYTES);
+        let p = item_of(&r, b).palette.as_ref().expect("skinned");
+        assert_eq!(
+            (p.block.first, p.block.count),
+            (4, 2),
+            "and it has its block"
+        );
+        assert!(r.take_palette_error().is_none());
+        r.remove_item(b);
+        r.remove_item(a);
+        assert_eq!(r.palettes.ranges.used(), 0);
     }
 }
