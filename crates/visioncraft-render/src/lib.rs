@@ -4549,7 +4549,9 @@ impl Renderer {
 
     /// A larger palette pool, with room for `needed` matrices more: every item's block is handed
     /// out again (an item that found no room before gets one) and written anew from what it kept;
-    /// the bases its instances carry follow. The buffer changed: group 0 is bound again.
+    /// the bases its instances carry follow. The buffer changed: group 0 is bound again. An item
+    /// that gets its block here drew nothing until now: it is a mover (`moved`, so the maps its
+    /// shadow falls in are made stale) and the bounds are made again (`bounds_dirty`).
     fn grow_palettes(&mut self, needed: u32) -> Result<(), String> {
         let Some(capacity) = self.palettes.ranges.grown(needed, self.palette_limit) else {
             return Err(format!(
@@ -4558,12 +4560,13 @@ impl Renderer {
             ));
         };
         self.palettes = batch::PalettePool::new(&self.device, capacity);
-        let mut written = Vec::new();
+        let (mut written, mut arrived) = (Vec::new(), Vec::new());
         for i in 0..self.items.len() {
             let Some(mut item) = self.items[i].take() else {
                 continue;
             };
             if let Some(p) = &mut item.palette {
+                let was_none = p.block.count == 0;
                 let count = p.slots.len() as u32 * p.joints;
                 p.block =
                     self.palettes
@@ -4573,12 +4576,27 @@ impl Renderer {
                             written.push(i as u32);
                             batch::Span::new(first, count)
                         });
+                if was_none && p.block.count > 0 {
+                    arrived.push(i as u32);
+                }
             }
             self.items[i] = Some(item);
         }
         for i in written {
             self.write_palettes(ItemId(i));
             self.write_instances(ItemId(i));
+        }
+        // It casts from this frame on: listed once like any mover, however it came by its block.
+        for &i in &arrived {
+            if let Some(Some(item)) = self.items.get_mut(i as usize)
+                && !item.moved
+            {
+                item.moved = true;
+                self.moved.push(i);
+            }
+        }
+        if !arrived.is_empty() {
+            self.bounds_dirty = true;
         }
         self.rebind_globals();
         Ok(())
