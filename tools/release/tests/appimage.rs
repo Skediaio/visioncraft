@@ -3,12 +3,20 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `cargo xtask <args>` in an empty folder of its own: its exit code (0 success, 1 failure,
 /// 2 a wrong command line), what it printed, and the folder, which a refused command must not
-/// have filled.
+/// have filled. One folder per call, not per test: the tests run in parallel and two name a
+/// call `unknown`, and a call removes its folder when it ends, which took the folder from under
+/// the other test's call that had just made it (the program then failed to start: `NotFound`).
 fn xtask(name: &str, args: &[&str]) -> (Option<i32>, String, String, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("release-xtask-{}-{name}", std::process::id()));
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "release-xtask-{}-{call}-{name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create a test folder");
     let out = Command::new(env!("CARGO_BIN_EXE_release"))
