@@ -13754,15 +13754,17 @@ mod tests {
         (device, queue, r, item, arm)
     }
 
-    /// A few frames for the sky and the environment to settle, then the picture: the same
-    /// for a scene that did not change.
+    /// A picture of a settled scene: the environment finished in one go (`finish_environment`)
+    /// and every cascade drawn, two frames for what they leave to the next, then the frame
+    /// `snap` reads. The same for a scene that did not change.
     fn settled(
         r: &mut Renderer,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         name: &str,
     ) -> Vec<u8> {
-        for _ in 0..30 {
+        r.finish_environment();
+        for _ in 0..2 {
             frame(device, queue, r);
         }
         snap(r, device, queue, name)
