@@ -535,6 +535,76 @@ fn a_detail_shows_near_the_eye_only_where_its_layer_is() {
     );
 }
 
+/// RGBA8 with its mips, for a square array texture of `side` texels per layer.
+fn array_bytes(side: u32) -> u64 {
+    let mut sum = 0;
+    let mut s = side;
+    loop {
+        sum += u64::from(s) * u64::from(s) * 4;
+        if s == 1 {
+            return sum;
+        }
+        s >>= 1;
+    }
+}
+
+/// The terrain textures the renderer accounts (`RenderStats::texture_breakdown`) after a frame.
+fn terrain_bytes(r: &Renderer) -> u64 {
+    r.stats()
+        .texture_breakdown
+        .iter()
+        .find(|(l, _)| *l == "terrain")
+        .map_or(0, |(_, b)| *b)
+}
+
+/// A detail without maps, as the app passes one until the library has loaded its texture
+/// (`Library::layer_textures` gives nothing before). White and flat change nothing.
+fn unmapped() -> TerrainDetail {
+    TerrainDetail {
+        base_color_map: None,
+        normal_map: None,
+        tile_m: 0.5,
+        strength: 1.0,
+        fade_m: 1000.0,
+    }
+}
+
+/// The two detail arrays (albedo and normal) are 1x1 texels per layer while no layer has a
+/// detail map, and 512^2 per layer from the first that has one: about 22 MB at 8 layers, which
+/// every terrain without a detail paid for white placeholders. A detail without maps holds
+/// nothing to show, so it costs nothing and changes nothing either; removing the detail gives
+/// the memory back.
+#[test]
+fn the_detail_arrays_are_1x1_until_a_layer_has_a_detail_map() {
+    let mut r = renderer(W, H);
+    let m = maps(&mut r);
+    scene(&mut r);
+    let near = near_camera(W as f32 / H as f32);
+    let base = shot(&mut r, &two_layers(&m, None), near);
+    // Per layer: three arrays of 512^2 and two detail arrays of 1x1, or of 512^2 with a detail.
+    let layer_arrays = 3 * array_bytes(512);
+    let small = 2 * (layer_arrays + 2 * array_bytes(1));
+    let full = 2 * (layer_arrays + 2 * array_bytes(512));
+    assert_eq!(terrain_bytes(&r), small, "without a detail");
+    let white = shot(&mut r, &two_layers(&m, Some(unmapped())), near);
+    assert_eq!(
+        terrain_bytes(&r),
+        small,
+        "a detail without maps took the full arrays"
+    );
+    assert_eq!(white, base, "a detail without maps changed the picture");
+    let with = shot(&mut r, &two_layers(&m, Some(detail(&m, 0.8))), near);
+    assert_eq!(terrain_bytes(&r), full, "with a detail");
+    assert_ne!(with, base, "the detail does not show");
+    let again = shot(&mut r, &two_layers(&m, None), near);
+    assert_eq!(
+        terrain_bytes(&r),
+        small,
+        "removing the detail kept the full arrays"
+    );
+    assert_eq!(again, base, "removing the detail changed the picture");
+}
+
 const RED: usize = 0;
 const GREEN: usize = 1;
 
