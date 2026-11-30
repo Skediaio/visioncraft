@@ -363,8 +363,13 @@ mod tests {
         host
     }
 
+    /// `query.clips` on the hinge: a model with a clip and without a skin.
     fn swing() -> Value {
-        json!({"clips": [{"name": "swing", "duration_s": 1.0, "channels": 1}], "warnings": []})
+        json!({
+            "clips": [{"name": "swing", "duration_s": 1.0, "channels": 1}],
+            "warnings": [],
+            "skin": null,
+        })
     }
 
     /// A catalogue asset with one level of detail at `file`, of the size of a box.
@@ -402,7 +407,7 @@ mod tests {
         }
         assert_eq!(
             ask(&mut host, "user:uo2").unwrap(),
-            json!({"clips": [], "warnings": []})
+            json!({"clips": [], "warnings": [], "skin": null})
         );
         for (model, word) in [
             ("user:uo9", "no imported object `uo9`"),
@@ -692,7 +697,7 @@ mod tests {
         let text = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(text).unwrap(),
-            json!({"clips": [], "warnings": []})
+            json!({"clips": [], "warnings": [], "skin": null})
         );
     }
 
@@ -716,7 +721,9 @@ mod tests {
         assert_eq!(params, ["model"]);
         assert_eq!(
             d.result.as_deref(),
-            Some("{clips: [{name, duration_s, channels}], warnings: [string]}")
+            Some(
+                "{clips: [{name, duration_s, channels}], warnings: [string], skin: {joints, influences_max} | null}"
+            )
         );
         assert!(!d.undoable);
         let list = commands::command_list(
