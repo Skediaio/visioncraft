@@ -96,6 +96,7 @@ mod impostor;
 mod lightning;
 pub mod lights;
 pub mod lod;
+mod projection;
 mod sea;
 pub mod shadow;
 pub mod sky;
@@ -119,6 +120,7 @@ pub use hardware::{GpuKind, HardwareProbe, Score, calibrate, relative_cost, star
 pub use hdri::{HdriCalibration, HdriImage, OVERCAST_LUX, calibrate_hdri, estimate_sun};
 pub use impostor::{ImpostorId, atlas_layout, impostor_views};
 pub use lights::{Light, LightKind};
+pub use projection::{depth_resolution, perspective};
 pub use sea::Sea;
 pub use sky::Sun;
 pub use stats::{RenderStats, TARGET_MS, ULTRA_HEADROOM, WaterItem, WaterSurface, suggest_quality};
@@ -133,16 +135,22 @@ pub use wind::Wind;
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// The depth buffer's value at the far plane. The camera's buffers (the depth pre-pass, the
-/// forward, transparent, glass, sky, ground, sea and rain passes over its depth, and every
-/// planar reflection's) are cleared to it; common.wgsl's `FAR_DEPTH` is the same value.
-pub(crate) const FAR_DEPTH: f32 = 1.0;
-/// The depth test of the camera's passes: a fragment passes when it lies nearer than what the
-/// buffer holds, and with `NEARER_OR_EQUAL` also when it lies as near (the sky, the ground,
+/// The camera's depth buffer is reversed-Z on `Depth32Float`: this is its value at the far
+/// plane, to which the camera's buffers are cleared (the depth pre-pass, the forward,
+/// transparent, glass, sky, ground, sea and rain passes over its depth, and every planar
+/// reflection's), the near plane lying at 1. common.wgsl's `FAR_DEPTH` is the same value. A
+/// 32-bit float keeps its relative precision all along its range, so the buffer tells two
+/// surfaces apart by about 2^-24 x their distance from the eye, whatever the near plane
+/// (`depth_resolution`), where a standard buffer loses that with distance^2 / near. The
+/// host's projection stays standard, depth 0..1 (`Renderer::set_camera`): the CPU works with
+/// it, and `write_globals` reverses the GPU's copy (`projection::reverse_z`).
+pub(crate) const FAR_DEPTH: f32 = 0.0;
+/// The depth test of the camera's passes over the reversed buffer: a fragment passes when its
+/// depth is greater, and with `NEARER_OR_EQUAL` also when it is equal (the sky, the ground,
 /// water, glass and the transparents over the opaque scene). `Equal` (the forward pass's
-/// cutout, `fs_impostor`) reads the same in both directions and stays.
-pub(crate) const NEARER: wgpu::CompareFunction = wgpu::CompareFunction::Less;
-pub(crate) const NEARER_OR_EQUAL: wgpu::CompareFunction = wgpu::CompareFunction::LessEqual;
+/// cutout, `fs_impostor`) reads the same in both directions.
+pub(crate) const NEARER: wgpu::CompareFunction = wgpu::CompareFunction::Greater;
+pub(crate) const NEARER_OR_EQUAL: wgpu::CompareFunction = wgpu::CompareFunction::GreaterEqual;
 /// The clear value of the depth buffers that stay standard Z whatever the camera's does (an
 /// orthographic map has depth 0 at its near plane and 1 at its far one): the shadow cascades,
 /// the snow cover map, the impostor bakes (impostor.rs) and the hardware calibration
@@ -7902,6 +7910,9 @@ impl Renderer {
         clip: Option<f32>,
     ) {
         let exposure = self.exposure();
+        // The GPU's projection is reversed (`projection::reverse_z`), here and in every planar
+        // reflection's globals; the host's standard one stays the CPU's (`self.proj`).
+        let proj = projection::reverse_z(proj);
         let view_proj = proj * view;
         let q = &self.quality;
         let mut b = Bytes::default();
@@ -10940,10 +10951,11 @@ mod tests {
     }
 
     /// Every camera pass tests its depth with the named compares (`NEARER`, `NEARER_OR_EQUAL`),
-    /// so that reversing the buffer is a change of constants. A raw `Less` remains in lib.rs
-    /// only on the standard-Z shadow maps (the shadow pipeline and the impostors' shadow arm,
-    /// each saying so just above), a raw `LessEqual` only in the shadow sampler and in the
-    /// `NEARER_OR_EQUAL` definition; terrain.rs, grass.rs and sea.rs have neither.
+    /// so that turning the buffer round is a change of constants. lib.rs has no raw compare
+    /// outside four places: the two definitions, `Less` on the standard-Z shadow maps (the
+    /// shadow pipeline and the impostors' shadow arm, each saying so just above) and
+    /// `LessEqual` in the shadow sampler; the forward pass's cutout `Equal` reads the same in
+    /// both directions and may stay. terrain.rs, grass.rs and sea.rs have no raw `Less`.
     #[test]
     fn camera_pipelines_use_the_named_compares() {
         let lines: Vec<&str> = include_str!("lib.rs")
@@ -10952,29 +10964,50 @@ mod tests {
             .expect("lib.rs before its tests")
             .lines()
             .collect();
-        let raw = |needle: &str| -> Vec<usize> {
-            lines
-                .iter()
-                .enumerate()
-                .filter_map(|(i, l)| l.contains(needle).then_some(i))
-                .collect()
-        };
-        let less = raw("CompareFunction::Less,");
-        assert_eq!(less.len(), 2, "lines {less:?}");
-        for i in less {
-            let above = lines[i - 8..i].join("\n");
-            assert!(above.contains("Standard Z"), "line {i}: {above}");
+        let (mut named, mut shadow_maps, mut sampler, mut equal) = (0, 0, 0, 0);
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains("CompareFunction::") || line.trim_start().starts_with("//") {
+                continue;
+            }
+            let above = lines[i.saturating_sub(8)..i].join("\n");
+            if line.contains("const NEARER") {
+                named += 1;
+            } else if line.contains("CompareFunction::Less,") && above.contains("Standard Z") {
+                shadow_maps += 1;
+            } else if line.contains("compare: Some(wgpu::CompareFunction::LessEqual)") {
+                sampler += 1;
+            } else if line.contains("CompareFunction::Equal") {
+                equal += 1;
+            } else {
+                panic!(
+                    "a raw depth compare outside the named ones, line {}: {line}",
+                    i + 1
+                );
+            }
         }
-        let or_equal = raw("CompareFunction::LessEqual");
-        assert_eq!(or_equal.len(), 2, "lines {or_equal:?}");
-        assert!(lines[or_equal[0]].contains("const NEARER_OR_EQUAL"));
-        assert!(lines[or_equal[1]].contains("compare: Some("));
+        assert_eq!((named, shadow_maps, sampler), (2, 2, 1));
+        assert!(equal >= 2, "{equal} cutout compares");
         for (name, source) in [
             ("terrain.rs", include_str!("terrain.rs")),
             ("grass.rs", include_str!("grass.rs")),
             ("sea.rs", include_str!("sea.rs")),
         ] {
             assert!(!source.contains("CompareFunction::Less"), "{name}");
+        }
+    }
+
+    /// The helpers that read the depth buffer through `FAR_DEPTH` ask WGSL's `select(f, t, cond)`,
+    /// which is `t` when `cond` is true and `f` otherwise: the first operand is the reversed
+    /// buffer's reading, the second the standard one's (`FAR_DEPTH > 0.5`). Both ways round they
+    /// compile and validate; with them swapped the sea's clamp hid it nearer than a kilometre.
+    #[test]
+    fn the_depth_helpers_take_the_reversed_reading_first() {
+        for line in [
+            "return select(max(a, b), min(a, b), FAR_DEPTH > 0.5);",
+            "return select(d <= 0.0, d >= 1.0, FAR_DEPTH > 0.5);",
+            "return select(c.w - c.z, c.z, FAR_DEPTH > 0.5);",
+        ] {
+            assert!(COMMON.contains(line), "{line}");
         }
     }
 
