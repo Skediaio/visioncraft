@@ -2422,7 +2422,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pipe-length"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "visioncraft",
@@ -2656,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "release"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "png 0.17.16",
  "serde_json",
@@ -3369,7 +3369,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "visioncraft"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "egui",
@@ -3398,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "visioncraft-assets"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "visioncraft-automation"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "craft3d-doc",
  "getrandom 0.4.3",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "visioncraft-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "glam",
  "png 0.17.16",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "visioncraft-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "craft3d-doc",
  "craft3d-format",
@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "visioncraft-flora"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "png 0.18.1",
  "serde",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "visioncraft-render"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "glam",
  "naga",

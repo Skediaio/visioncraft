@@ -22,10 +22,11 @@ nothing here is a promise of a date.
 - **GPU skinning for GameCraft** (in v0.2.0): linear-blend skinning of glTF skins (joints and
   weights per vertex, a joint palette per instance) in every vertex stage, skinned items kept
   out of the far shadow cache.
-- **Mesh arena reserve for GameCraft** (verifying): the mesh arena starts at 2^16
-  vertices and doubles, copying everything it holds each time; on a large GameCraft scene (300k
-  entities, 300 roads of 8 km) that costs 2 to 2.8 s of the first scene. A caller-side reserve
-  (a capacity hint or `reserve(vertices)` before a batch of uploads) sizes it once.
+- **v0.2.1** (released): mesh arenas grow by copy only up to 2 Mi vertices and then start a
+  new arena beside the last; `Renderer::reserve_meshes(vertices, indices)` lets a host that knows
+  its scene size make the arenas once (GameCraft's project open), and draws are grouped per arena.
+  Also: terrain detail arrays stay 1x1 until a detail map is loaded, `terrain.set_layer_detail`
+  echoes its numbers as set, and a test pins that every renderer draws its own textures.
 - **AppImage** (in v0.2.0): a Linux AppImage of the desktop app as a release asset, covered by
   `SHA256SUMS`.
 - **Test memory** (checked): the lib tests' growth in one process is glibc's per-thread arenas,
