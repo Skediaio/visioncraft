@@ -1138,6 +1138,65 @@ struct Block {
     beyond: bool,
 }
 
+/// What a joint palette must be ([`Renderer::set_instance_palette`],
+/// [`Renderer::set_skinned_instances`]): as many matrices as the mesh has joints, every one
+/// finite and affine.
+fn check_palette(palette: &[Mat4], joints: u32) -> Result<(), String> {
+    if palette.len() != joints as usize {
+        return Err(format!(
+            "{} matrices for a palette of {joints} joints",
+            palette.len()
+        ));
+    }
+    // A NaN or an infinity would go to the GPU as it is: every vertex it touches vanishes or
+    // spreads over the scene, and the bounds made from it are nothing.
+    if palette
+        .iter()
+        .flat_map(Mat4::to_cols_array)
+        .any(|f| !f.is_finite())
+    {
+        return Err("palette matrices must be finite (no NaN, no infinity)".into());
+    }
+    if palette
+        .iter()
+        .any(|m| m.x_axis.w != 0.0 || m.y_axis.w != 0.0 || m.z_axis.w != 0.0 || m.w_axis.w != 1.0)
+    {
+        return Err("palette matrices must be affine (last row 0, 0, 0, 1)".into());
+    }
+    Ok(())
+}
+
+/// For each matrix of `instances`, the instance of `old` (its matrices) with the same matrix
+/// that no earlier one took, the first in `old`'s order (`None`: there was none left). An
+/// instance is its matrix (`Renderer::set_instances`). Through a hash on the matrices' bits, so
+/// a crowd costs a pass and not a search per instance. Two matrices are the same here when
+/// their bits are (negative zero aside, which is zero): a NaN is only ever the NaN with its
+/// own bits.
+fn matched(old: &[Mat4], instances: &[Mat4]) -> Vec<Option<usize>> {
+    fn key(m: &Mat4) -> [u32; 16] {
+        m.to_cols_array().map(|f| {
+            let bits = f.to_bits();
+            if bits & 0x7fff_ffff == 0 { 0 } else { bits }
+        })
+    }
+    let mut by_key: std::collections::HashMap<
+        [u32; 16],
+        std::collections::VecDeque<usize>,
+        std::hash::BuildHasherDefault<Fx>,
+    > = std::collections::HashMap::with_capacity_and_hasher(old.len(), Default::default());
+    for (k, m) in old.iter().enumerate() {
+        by_key.entry(key(m)).or_default().push_back(k);
+    }
+    instances
+        .iter()
+        .map(|m| {
+            by_key
+                .get_mut(&key(m))
+                .and_then(std::collections::VecDeque::pop_front)
+        })
+        .collect()
+}
+
 /// The ranges of consecutive elements of `items` that are `same` as the one before: a partition
 /// of `0..items.len()`, in order.
 fn same_ranges<T>(items: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<std::ops::Range<u32>> {
@@ -4387,34 +4446,13 @@ impl Renderer {
                 .palette
                 .as_ref()
                 .ok_or_else(|| "not a skinned item (add_skinned_item)".to_string())?;
-            if palette.len() != p.joints as usize {
-                return Err(format!(
-                    "{} matrices for a palette of {} joints",
-                    palette.len(),
-                    p.joints
-                ));
-            }
             if index >= p.slots.len() {
                 return Err(format!(
                     "instance {index} of an item with {}",
                     p.slots.len()
                 ));
             }
-            // A NaN or an infinity would go to the GPU as it is: every vertex it touches
-            // vanishes or spreads over the scene, and the bounds made from it are nothing.
-            if palette
-                .iter()
-                .flat_map(Mat4::to_cols_array)
-                .any(|f| !f.is_finite())
-            {
-                return Err("palette matrices must be finite (no NaN, no infinity)".into());
-            }
-            if palette.iter().any(|m| {
-                m.x_axis.w != 0.0 || m.y_axis.w != 0.0 || m.z_axis.w != 0.0 || m.w_axis.w != 1.0
-            }) {
-                return Err("palette matrices must be affine (last row 0, 0, 0, 1)".into());
-            }
-            Ok(())
+            check_palette(palette, p.joints)
         })();
         if let Err(e) = check {
             self.items[id.0 as usize] = Some(item);
@@ -4689,7 +4727,80 @@ impl Renderer {
         slot
     }
 
+    /// An item's instance transforms anew. A scene change: the bounds are made again and every
+    /// shadow cache is dropped when the frame is drawn; for the few instances that move every
+    /// frame, [`Self::set_instance`] is. The instances are sorted by ground cell
+    /// ([`Self::instance_order`]).
+    ///
+    /// A skinned item's instances keep their palettes through it while an instance is its
+    /// matrix: one given again takes the palette of the one that stood there, wherever the sort
+    /// puts it (the same number of instances, or another: the ones that stay keep theirs, the
+    /// new ones are at identity). So once a character *walks* (its matrix changes), the host
+    /// must send its palette again ([`Self::set_instance_palette`]) or give matrices and
+    /// palettes together ([`Self::set_skinned_instances`]).
+    ///
+    /// Panics on a matrix whose last row is not 0, 0, 0, 1 (the spare components carry data),
+    /// and leaves the item as it was when it does.
     pub fn set_instances(&mut self, id: ItemId, instances: &[Mat4]) {
+        self.set_instances_with(id, instances, None);
+    }
+
+    /// Every instance of a skinned item anew, with its palette: `matrices[i]` moves with
+    /// `palettes[i]`, wherever the sort puts them ([`Self::instance_order`]) and whatever was
+    /// there before. No palette is matched (as [`Self::set_instances`] does): each is the host's,
+    /// as listed ([`Self::set_instance_palette`] for what one holds). For a crowd whose
+    /// characters all walk, one call, and no bookkeeping of who was where on the host's side.
+    ///
+    /// Like [`Self::set_instances`] this is a scene change: the bounds are made again and every
+    /// shadow cache is dropped when the frame is drawn. For the few that move every frame,
+    /// [`Self::set_instance`] with [`Self::set_instance_palette`] are.
+    ///
+    /// An error changes nothing: an unknown or removed item, a plain item, not as many palettes
+    /// as matrices, a palette of another size than the mesh's `MeshSkin::palette`, a palette
+    /// matrix that is not finite or not affine, an instance matrix whose last row is not
+    /// 0, 0, 0, 1.
+    pub fn set_skinned_instances(
+        &mut self,
+        id: ItemId,
+        matrices: &[Mat4],
+        palettes: &[&[Mat4]],
+    ) -> Result<(), String> {
+        let check = || {
+            let item = self
+                .items
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| "unknown or removed item".to_string())?;
+            let p = item
+                .palette
+                .as_ref()
+                .ok_or_else(|| "not a skinned item (add_skinned_item)".to_string())?;
+            if palettes.len() != matrices.len() {
+                return Err(format!(
+                    "{} palettes for {} matrices: as many palettes as matrices",
+                    palettes.len(),
+                    matrices.len()
+                ));
+            }
+            for (i, palette) in palettes.iter().enumerate() {
+                check_palette(palette, p.joints).map_err(|e| format!("palette {i}: {e}"))?;
+            }
+            if matrices
+                .iter()
+                .any(|m| m.y_axis.w != 0.0 || m.z_axis.w != 0.0 || m.w_axis.w != 1.0)
+            {
+                return Err("instance matrices must be affine (last row 0, 0, 0, 1)".into());
+            }
+            Ok(())
+        };
+        check()?;
+        self.set_instances_with(id, matrices, Some(palettes));
+        Ok(())
+    }
+
+    /// [`Renderer::set_instances`], with the palettes of a skinned item's instances when given
+    /// ([`Renderer::set_skinned_instances`]): `given[i]` is the palette of `instances[i]`.
+    fn set_instances_with(&mut self, id: ItemId, instances: &[Mat4], given: Option<&[&[Mat4]]>) {
         let n = instances.len() as u32;
         // The last row but the wind's frequency (x's w) is spare: gathered instances carry their
         // material and mesh there (`Gather`). Checked before the item is taken out below, so a
@@ -4770,70 +4881,89 @@ impl Renderer {
         // ones are at identity (or no range: `take_palette_error`).
         let mut upload_palettes = false;
         if let Some(joints) = item.palette.as_ref().map(|p| p.joints) {
-            if n as usize == item.palette.as_ref().map_or(0, |p| p.slots.len()) {
-                let p = item.palette.as_mut().expect("skinned");
-                let mut kept = vec![false; old.len()];
-                let mut moved = Vec::with_capacity(n as usize);
-                for &i in &order {
-                    let m = instances[i as usize];
-                    moved.push(old.iter().enumerate().find_map(|(k, o)| {
-                        (!kept[k] && *o == m).then(|| {
-                            kept[k] = true;
-                            p.slots[k]
-                        })
-                    }));
-                }
-                let mut left = p
-                    .slots
-                    .iter()
-                    .zip(&kept)
-                    .filter(|(_, k)| !**k)
-                    .map(|(s, _)| *s)
-                    .collect::<Vec<_>>()
-                    .into_iter();
-                p.slots = moved
-                    .into_iter()
-                    .map(|s| {
-                        s.unwrap_or_else(|| left.next().expect("as many palettes as instances"))
-                    })
-                    .collect();
-            } else {
-                // Another number of instances: a new block (or none: `take_palette_error`), in
-                // which an instance whose matrix was there before keeps the palette of the one
-                // that stood there (an instance is its matrix, as above), wherever the sort put
-                // it; only the others are at identity.
-                let Some(before) = item.palette.take() else {
-                    unreachable!("skinned")
-                };
-                self.palettes
-                    .ranges
-                    .release(before.block.first, before.block.count);
-                let taken = vec![false; old.len()];
-                let carried: Vec<Option<usize>> = item
-                    .transforms
-                    .iter()
-                    .map(|m| {
-                        old.iter()
-                            .enumerate()
-                            .find_map(|(k, o)| (!taken[k] && o == m).then_some(k))
-                    })
-                    .collect();
-                upload_palettes = match self.give_palettes(&mut item, joints) {
-                    Ok(()) => {
-                        let p = item.palette.as_mut().expect("skinned");
-                        let joints = p.joints as usize;
-                        for (i, k) in carried.iter().enumerate() {
-                            if let Some(k) = k {
-                                p.cpu[i * joints..(i + 1) * joints].copy_from_slice(before.of(*k));
+            match given {
+                // As listed (`set_skinned_instances`): the palette at each place in the pool
+                // is the one given with its matrix, whoever stood there. The block is laid out
+                // in the pool's order and written whole (nothing reaches the GPU when the
+                // item has no block: `write_palettes`).
+                Some(palettes) => {
+                    if n as usize != item.palette.as_ref().map_or(0, |p| p.slots.len()) {
+                        self.free_palettes(&mut item);
+                        upload_palettes = match self.give_palettes(&mut item, joints) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                self.palette_error = Some(e);
+                                false
                             }
+                        };
+                    } else {
+                        upload_palettes = true;
+                    }
+                    let p = item.palette.as_mut().expect("skinned");
+                    p.slots.clear();
+                    p.slots.extend(0..n);
+                    for (place, &i) in order.iter().enumerate() {
+                        let at = place * joints as usize;
+                        p.cpu[at..at + joints as usize].copy_from_slice(palettes[i as usize]);
+                    }
+                }
+                None if n as usize == item.palette.as_ref().map_or(0, |p| p.slots.len()) => {
+                    let p = item.palette.as_mut().expect("skinned");
+                    // The old instance each place is (`matched`): its palette's slot, else one
+                    // left over.
+                    let same = matched(&old, &item.transforms);
+                    let slots = std::mem::take(&mut p.slots);
+                    let mut taken = vec![false; old.len()];
+                    for k in same.iter().flatten() {
+                        taken[*k] = true;
+                    }
+                    let mut left = slots
+                        .iter()
+                        .zip(&taken)
+                        .filter(|(_, k)| !**k)
+                        .map(|(s, _)| *s)
+                        .collect::<Vec<_>>()
+                        .into_iter();
+                    p.slots = same
+                        .iter()
+                        .map(|s| {
+                            s.map_or_else(
+                                || left.next().expect("as many palettes as instances"),
+                                |k| slots[k],
+                            )
+                        })
+                        .collect();
+                }
+                None => {
+                    // Another number of instances: a new block (or none: `take_palette_error`), in
+                    // which an instance whose matrix was there before keeps the palette of the one
+                    // that stood there (an instance is its matrix, as above), wherever the sort put
+                    // it; only the others are at identity.
+                    let Some(before) = item.palette.take() else {
+                        unreachable!("skinned")
+                    };
+                    self.palettes
+                        .ranges
+                        .release(before.block.first, before.block.count);
+                    let carried = matched(&old, &item.transforms);
+                    upload_palettes = match self.give_palettes(&mut item, joints) {
+                        Ok(()) => {
+                            let p = item.palette.as_mut().expect("skinned");
+                            let joints = p.joints as usize;
+                            for (i, k) in carried.iter().enumerate() {
+                                if let Some(k) = k {
+                                    p.cpu[i * joints..(i + 1) * joints]
+                                        .copy_from_slice(before.of(*k));
+                                }
+                            }
+                            true
                         }
-                        true
-                    }
-                    Err(e) => {
-                        self.palette_error = Some(e);
-                        false
-                    }
-                };
+                        Err(e) => {
+                            self.palette_error = Some(e);
+                            false
+                        }
+                    };
+                }
             }
         }
         self.items[id.0 as usize] = Some(item);
@@ -15104,5 +15234,90 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         r.set_instance_palette(item, 0, &swing(90.0))
             .expect("palette");
         frame(&device, &queue, &mut r);
+    }
+
+    /// `set_skinned_instances` gives every instance its matrix and its palette together, as
+    /// listed (no matching of what was there before): two that swap places keep their own
+    /// poses, another count takes the palettes by index, and a wrong call changes nothing.
+    #[test]
+    fn set_skinned_instances_poses_each_instance_as_listed() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        r.resize(64, 36);
+        r.set_quality(Quality::MEDIUM);
+        r.set_ground(Some(Ground::default()));
+        r.set_sun(&Sun::from_angles(200.0, 45.0));
+        let (view, proj, eye) = demo::camera(
+            Vec3::new(1.5, 1.7, -2.0),
+            Vec3::new(1.5, 0.6, 2.0),
+            64.0 / 36.0,
+        );
+        r.set_camera(view, proj, eye);
+        let material = r.add_material(&Material::default());
+        let mesh = r.add_mesh(&arm(true, 20).mesh()).expect("mesh");
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 2.0));
+        let (a, b, c) = (at(0.0), at(1.0), at(2.0));
+        let (rest, up, tilted) = (vec![Mat4::IDENTITY; 2], swing(90.0), swing(60.0));
+        let item = r
+            .add_skinned_item(mesh, material, &[a, b])
+            .expect("skinned item");
+        // The second arm's far half points up.
+        r.set_instance_palette(item, 1, &up).expect("palette");
+        let b_up = settled(&mut r, &device, &queue, "listed-b-up");
+        // The other way round, each with its own palette as listed: the same picture.
+        r.set_skinned_instances(item, &[b, a], &[&up, &rest])
+            .expect("skinned instances");
+        assert_eq!(item_of(&r, item).transforms, vec![b, a]);
+        let p = item_of(&r, item).palette.as_ref().expect("skinned");
+        assert_eq!(p.of(0), &up[..]);
+        assert_eq!(p.of(1), &rest[..]);
+        let swapped = settled(&mut r, &device, &queue, "listed-swapped");
+        assert_same_picture(&b_up, &swapped, "each kept its own pose");
+        // Another count: three, each with the palette at its index.
+        r.set_skinned_instances(item, &[a, b, c], &[&rest, &tilted, &up])
+            .expect("skinned instances");
+        assert_eq!(item_of(&r, item).transforms, vec![a, b, c]);
+        let p = item_of(&r, item).palette.as_ref().expect("skinned");
+        assert_eq!(p.of(0), &rest[..]);
+        assert_eq!(p.of(1), &tilted[..]);
+        assert_eq!(p.of(2), &up[..]);
+        let three = settled(&mut r, &device, &queue, "listed-three");
+        assert_other_picture(&swapped, &three, "every instance got its own");
+        // A wrong call changes nothing.
+        let error = r
+            .set_skinned_instances(item, &[a, b], &[&rest])
+            .unwrap_err();
+        assert!(error.contains("as many palettes"), "{error}");
+        let error = r
+            .set_skinned_instances(item, &[a, b, c], &[&rest, &[Mat4::IDENTITY; 3], &rest])
+            .unwrap_err();
+        assert!(error.contains("3 matrices for a palette of 2"), "{error}");
+        let error = r
+            .set_skinned_instances(item, &[a, b, c], &[&rest, &rest])
+            .unwrap_err();
+        assert!(error.contains("as many palettes"), "{error}");
+        let mut nan = swing(90.0);
+        nan[1].x_axis.x = f32::NAN;
+        let error = r
+            .set_skinned_instances(item, &[a, b, c], &[&nan, &rest, &rest])
+            .unwrap_err();
+        assert!(error.contains("finite"), "{error}");
+        let mut bad = a;
+        bad.w_axis.w = 2.0;
+        let error = r
+            .set_skinned_instances(item, &[bad, b, c], &[&rest, &rest, &rest])
+            .unwrap_err();
+        assert!(error.contains("affine"), "{error}");
+        assert_eq!(item_of(&r, item).transforms, vec![a, b, c]);
+        assert_eq!(
+            item_of(&r, item).palette.as_ref().expect("skinned").of(1),
+            &tilted[..]
+        );
+        let after = settled(&mut r, &device, &queue, "listed-after");
+        assert_same_picture(&three, &after, "nothing changed");
+        // A plain item is an error.
+        let plain = r.add_item(mesh, material, &[a]);
+        let error = r.set_skinned_instances(plain, &[a], &[&rest]).unwrap_err();
+        assert!(error.contains("skinned item"), "{error}");
     }
 }
