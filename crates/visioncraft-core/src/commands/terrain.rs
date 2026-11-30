@@ -347,10 +347,21 @@ fn set_layer_detail(project: &mut Project, params: &Value) -> Result<Value, Comm
     Ok(json!({
         "layer": p.layer,
         "texture": detail.texture,
-        "tile_m": detail.tile_m,
-        "strength": detail.strength,
-        "fade_m": detail.fade_m,
+        "tile_m": f32_number(detail.tile_m),
+        "strength": f32_number(detail.strength),
+        "fade_m": f32_number(detail.fade_m),
     }))
+}
+
+/// `v` as a JSON number at an `f32`'s precision: the shortest decimal that reads back as the
+/// same `f32`, as the project file has it. In `json!` an `f32` widens to an `f64`, and 0.3 came
+/// back as 0.30000001192092896.
+fn f32_number(v: f32) -> Value {
+    let shortest = v
+        .to_string()
+        .parse::<f64>()
+        .expect("the shortest decimal of a finite f32 parses");
+    Value::from(shortest)
 }
 
 fn stroke(project: &mut Project, params: &Value) -> Result<Value, CommandError> {
@@ -641,6 +652,39 @@ mod tests {
             .unwrap()
             .is_null(),
             "water lies over it now"
+        );
+    }
+
+    /// The result echoes its numbers as set, at an `f32`'s precision (what the project file
+    /// holds): 0.3 came back as 0.30000001192092896, the `f64` an `f32` widens to in `json!`.
+    #[test]
+    fn a_detail_result_echoes_its_numbers_as_set() {
+        let mut s = Session::new(Default::default());
+        s.run(
+            "terrain.create",
+            json!({"origin": [0, 0], "width_m": 10, "depth_m": 10, "base_material": "lawn"}),
+        )
+        .unwrap();
+        let r = s
+            .run(
+                "terrain.set_layer_detail",
+                json!({"layer": 0, "texture": "sand", "tile_m": 0.7, "strength": 0.3, "fade_m": 12.3}),
+            )
+            .unwrap();
+        assert_eq!(
+            r,
+            json!({"layer": 0, "texture": "sand", "tile_m": 0.7, "strength": 0.3, "fade_m": 12.3})
+        );
+        // The defaults echo as numbers too.
+        let r = s
+            .run(
+                "terrain.set_layer_detail",
+                json!({"layer": 0, "texture": "gravel"}),
+            )
+            .unwrap();
+        assert_eq!(
+            r,
+            json!({"layer": 0, "texture": "gravel", "tile_m": 1.0, "strength": 0.5, "fade_m": 30.0})
         );
     }
 
