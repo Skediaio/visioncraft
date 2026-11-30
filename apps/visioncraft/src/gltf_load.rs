@@ -38,7 +38,19 @@ pub struct GlbMaterial {
     /// Indices into [`Glb::images`].
     pub base_image: Option<usize>,
     pub normal_image: Option<usize>,
+    /// `metallicRoughnessTexture`'s image (G = roughness, B = metallic).
     pub orm_image: Option<usize>,
+    /// The red channel of `orm_image` is ambient occlusion: the file's `occlusionTexture` is
+    /// that image (a packed ORM, as TextureCraft writes one). glTF leaves the red channel of a
+    /// `metallicRoughnessTexture` undefined, so without such a texture it is not read.
+    pub orm_ao: bool,
+    /// `occlusionTexture`'s image when it is another image than `orm_image` (the renderer's own
+    /// occlusion slot reads it). `None` without an `occlusionTexture`, or when it is `orm_image`.
+    pub occlusion_image: Option<usize>,
+    /// `occlusionTexture.strength` (1 when absent): `ao = 1 + strength * (texel.r - 1)`.
+    pub occlusion_strength: f32,
+    /// `normalTexture.scale` (1 when absent): the tangent-space normal's x and y are scaled by it.
+    pub normal_scale: f32,
     pub emissive: [f32; 3],
     /// `KHR_materials_emissive_strength` (1 when absent).
     pub emissive_strength: f32,
@@ -60,6 +72,10 @@ impl Default for GlbMaterial {
             base_image: None,
             normal_image: None,
             orm_image: None,
+            orm_ao: false,
+            occlusion_image: None,
+            occlusion_strength: 1.0,
+            normal_scale: 1.0,
             emissive: [0.0; 3],
             emissive_strength: 1.0,
             alpha: Alpha::Opaque,
@@ -1088,6 +1104,43 @@ where
 /// part and the matrix from the part's node down to the node's parent.
 type Frame<'a> = (gltf::Node<'a>, Mat4, Option<(usize, Mat4)>);
 
+/// A file's material. Ambient occlusion comes from `occlusionTexture` alone, with its
+/// `strength` (glTF 2.0, "Occlusion"): the red channel of `metallicRoughnessTexture` is
+/// undefined in glTF, and exporters fill it with 0 or 1, so it is read only when the
+/// `occlusionTexture` is that same image (a packed ORM, as TextureCraft writes one). On another
+/// image it goes to the renderer's own occlusion slot.
+fn material_of(m: gltf::Material) -> GlbMaterial {
+    let pbr = m.pbr_metallic_roughness();
+    let name = m.name().unwrap_or_default().to_string();
+    let lower = name.to_lowercase();
+    let image = |t: gltf::texture::Texture| t.source().index();
+    let orm_image = pbr.metallic_roughness_texture().map(|i| image(i.texture()));
+    let occlusion = m.occlusion_texture().map(|i| image(i.texture()));
+    GlbMaterial {
+        base_color: pbr.base_color_factor(),
+        metallic: pbr.metallic_factor(),
+        roughness: pbr.roughness_factor(),
+        base_image: pbr.base_color_texture().map(|i| image(i.texture())),
+        normal_image: m.normal_texture().map(|i| image(i.texture())),
+        normal_scale: m.normal_texture().map_or(1.0, |n| n.scale()),
+        orm_image,
+        orm_ao: occlusion.is_some() && occlusion == orm_image,
+        occlusion_image: occlusion.filter(|i| Some(*i) != orm_image),
+        occlusion_strength: m.occlusion_texture().map_or(1.0, |o| o.strength()),
+        emissive: m.emissive_factor(),
+        emissive_strength: m.emissive_strength().unwrap_or(1.0),
+        alpha: match m.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => Alpha::Opaque,
+            gltf::material::AlphaMode::Mask => Alpha::Mask(m.alpha_cutoff().unwrap_or(0.5)),
+            gltf::material::AlphaMode::Blend => Alpha::Blend,
+        },
+        double_sided: m.double_sided(),
+        glass: lower.contains("glass") || m.transmission().is_some(),
+        emitter: lower.ends_with("_emitter"),
+        name,
+    }
+}
+
 pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(|e| format!("not a GLB: {e}"))?;
     let doc = &gltf.document;
@@ -1109,29 +1162,7 @@ pub fn parse(bytes: &[u8]) -> Result<Glb, String> {
         out.images.push(bytes.to_vec());
     }
     for m in doc.materials() {
-        let pbr = m.pbr_metallic_roughness();
-        let name = m.name().unwrap_or_default().to_string();
-        let lower = name.to_lowercase();
-        let image = |t: gltf::texture::Texture| t.source().index();
-        out.materials.push(GlbMaterial {
-            base_color: pbr.base_color_factor(),
-            metallic: pbr.metallic_factor(),
-            roughness: pbr.roughness_factor(),
-            base_image: pbr.base_color_texture().map(|i| image(i.texture())),
-            normal_image: m.normal_texture().map(|i| image(i.texture())),
-            orm_image: pbr.metallic_roughness_texture().map(|i| image(i.texture())),
-            emissive: m.emissive_factor(),
-            emissive_strength: m.emissive_strength().unwrap_or(1.0),
-            alpha: match m.alpha_mode() {
-                gltf::material::AlphaMode::Opaque => Alpha::Opaque,
-                gltf::material::AlphaMode::Mask => Alpha::Mask(m.alpha_cutoff().unwrap_or(0.5)),
-                gltf::material::AlphaMode::Blend => Alpha::Blend,
-            },
-            double_sided: m.double_sided(),
-            glass: lower.contains("glass") || m.transmission().is_some(),
-            emitter: lower.ends_with("_emitter"),
-            name,
-        });
+        out.materials.push(material_of(m));
     }
     // A primitive without a material uses this one.
     let default_material = out.materials.len();
@@ -1415,6 +1446,126 @@ pub(crate) mod tests {
         assert!(parse(b"not a glb").is_err());
     }
 
+    /// A GLB with one triangle, the given materials and embedded pictures (a PNG signature
+    /// each: the pictures stay encoded): one picture per distinct number in `sources`, and one
+    /// texture per entry of `sources`, over the picture of that number.
+    fn textured_glb(materials: Value, sources: &[usize]) -> Vec<u8> {
+        const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let images = sources.iter().copied().max().unwrap_or(0) + 1;
+        let mut bin = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bin.extend(c.to_le_bytes());
+            }
+        }
+        let mut views = vec![json!({"buffer": 0, "byteLength": 36})];
+        for _ in 0..images {
+            views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": PNG.len()}));
+            bin.extend(PNG);
+        }
+        pack(
+            &json!({
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+                "materials": materials,
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                               "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]}],
+                "bufferViews": views,
+                "buffers": [{"byteLength": bin.len()}],
+                "images": (0..images)
+                    .map(|i| json!({"bufferView": i + 1, "mimeType": "image/png"}))
+                    .collect::<Vec<_>>(),
+                "textures": sources.iter().map(|s| json!({"source": s})).collect::<Vec<_>>(),
+            }),
+            &bin,
+        )
+    }
+
+    /// glTF leaves the red channel of `metallicRoughnessTexture` undefined: without an
+    /// `occlusionTexture` there is no ambient occlusion, whatever an exporter put there.
+    #[test]
+    fn without_an_occlusion_texture_the_orm_red_is_not_occlusion() {
+        let g = parse(&textured_glb(
+            json!([{"name": "A", "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}}}]),
+            &[0],
+        ))
+        .unwrap();
+        let m = &g.materials[0];
+        assert_eq!(m.orm_image, Some(0));
+        assert!(!m.orm_ao, "the red channel is undefined in glTF");
+        assert_eq!(m.occlusion_image, None);
+        assert_eq!(m.occlusion_strength, 1.0);
+        assert_eq!((m.normal_image, m.normal_scale), (None, 1.0));
+        // The material of a primitive without one does not read its maps' red either.
+        assert!(!g.materials[1].orm_ao);
+    }
+
+    /// An `occlusionTexture` on the image of the `metallicRoughnessTexture` (a packed ORM, as
+    /// TextureCraft writes one): the one sample's red channel is the occlusion, with the strength.
+    #[test]
+    fn an_occlusion_texture_on_the_orm_image_is_its_red_channel_with_the_strength() {
+        let shared = json!({
+            "name": "B",
+            "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}},
+            "occlusionTexture": {"index": 0, "strength": 0.6},
+        });
+        let g = parse(&textured_glb(json!([shared]), &[0])).unwrap();
+        let m = &g.materials[0];
+        assert!(m.orm_ao);
+        assert_eq!((m.orm_image, m.occlusion_image), (Some(0), None));
+        assert_eq!(m.occlusion_strength, 0.6);
+        // The same picture through another texture is the same image.
+        let other_texture = json!({
+            "name": "B",
+            "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}},
+            "occlusionTexture": {"index": 1},
+        });
+        let g = parse(&textured_glb(json!([other_texture]), &[0, 0])).unwrap();
+        let m = &g.materials[0];
+        assert_eq!(g.images.len(), 1);
+        assert!(m.orm_ao, "one picture, two textures");
+        assert_eq!((m.occlusion_image, m.occlusion_strength), (None, 1.0));
+    }
+
+    /// An `occlusionTexture` on another image: that image shades from the renderer's own occlusion
+    /// slot, and the packed map's red channel is left alone. Without a strength it is 1.
+    #[test]
+    fn an_occlusion_texture_on_another_image_goes_to_the_occlusion_slot() {
+        let g = parse(&textured_glb(
+            json!([
+                {
+                    "name": "C",
+                    "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}},
+                    "occlusionTexture": {"index": 1, "strength": 0.8},
+                },
+                {"name": "E", "occlusionTexture": {"index": 1}},
+            ]),
+            &[0, 1],
+        ))
+        .unwrap();
+        let m = &g.materials[0];
+        assert!(!m.orm_ao);
+        assert_eq!((m.orm_image, m.occlusion_image), (Some(0), Some(1)));
+        assert_eq!(m.occlusion_strength, 0.8);
+        let e = &g.materials[1];
+        assert_eq!((e.orm_image, e.orm_ao), (None, false));
+        assert_eq!((e.occlusion_image, e.occlusion_strength), (Some(1), 1.0));
+    }
+
+    #[test]
+    fn the_normal_texture_scale_is_read() {
+        let g = parse(&textured_glb(
+            json!([{"name": "D", "normalTexture": {"index": 0, "scale": 0.5}}]),
+            &[0],
+        ))
+        .unwrap();
+        let m = &g.materials[0];
+        assert_eq!((m.normal_image, m.normal_scale), (Some(0), 0.5));
+    }
+
     /// The loader as it was before animations were read: every node's triangles flattened into
     /// model space. The reference for a model without animations.
     fn flat_parse(bytes: &[u8]) -> Result<Glb, String> {
@@ -1438,29 +1589,7 @@ pub(crate) mod tests {
             out.images.push(bytes.to_vec());
         }
         for m in doc.materials() {
-            let pbr = m.pbr_metallic_roughness();
-            let name = m.name().unwrap_or_default().to_string();
-            let lower = name.to_lowercase();
-            let image = |t: gltf::texture::Texture| t.source().index();
-            out.materials.push(GlbMaterial {
-                base_color: pbr.base_color_factor(),
-                metallic: pbr.metallic_factor(),
-                roughness: pbr.roughness_factor(),
-                base_image: pbr.base_color_texture().map(|i| image(i.texture())),
-                normal_image: m.normal_texture().map(|i| image(i.texture())),
-                orm_image: pbr.metallic_roughness_texture().map(|i| image(i.texture())),
-                emissive: m.emissive_factor(),
-                emissive_strength: m.emissive_strength().unwrap_or(1.0),
-                alpha: match m.alpha_mode() {
-                    gltf::material::AlphaMode::Opaque => Alpha::Opaque,
-                    gltf::material::AlphaMode::Mask => Alpha::Mask(m.alpha_cutoff().unwrap_or(0.5)),
-                    gltf::material::AlphaMode::Blend => Alpha::Blend,
-                },
-                double_sided: m.double_sided(),
-                glass: lower.contains("glass") || m.transmission().is_some(),
-                emitter: lower.ends_with("_emitter"),
-                name,
-            });
+            out.materials.push(material_of(m));
         }
         // A primitive without a material uses this one.
         let default_material = out.materials.len();
