@@ -163,7 +163,7 @@ const SUN_GLARE: [f32; 4] = [0.03, 0.025, 0.14, 0.35];
 /// How often the camera-centred far cascade is redrawn while the sun moves (frames).
 const FAR_SUN_PERIOD: u64 = 4;
 /// The share of a cascade's view-depth range over which scene.wgsl `cascades_shadow` blends
-/// into the next cascade (which it samples over that band too: `ShadeView::shades_from`).
+/// into the next cascade (which it samples over that band too: `ShadeView::shades_from_to`).
 const CASCADE_BLEND: f32 = 0.15;
 /// The lowest sine of the sun's elevation `shadow_reach` sweeps along: a sun on the horizon
 /// throws a shadow a thousand times the caster's height.
@@ -226,14 +226,30 @@ struct ShadeView {
 }
 
 impl ShadeView {
-    /// Whether the view shades from cascade `c` anywhere in `b` (a moved item's shadow, the
-    /// ground it can fall on): the cascade is sampled where the view depth lies from the end of
-    /// the cascade before, less their blend band (`CASCADE_BLEND`; from the eye for the first,
-    /// and from the eye too when any cascade before has a gap, i.e. does not cover its whole
-    /// slice with the map it was drawn with, since a point one misses falls through to the
-    /// next, which may miss it too), up to the cascade's own split (scene.wgsl
-    /// `cascades_shadow`); and only inside the view.
+    /// Whether the view shades from cascade `c` anywhere in the box `b` itself, at its own
+    /// nearest and farthest view depth (`depth_range`): for the tests. A moved item's shadow
+    /// is judged by its ends (`shades_from_to`).
+    #[cfg(test)]
     fn shades_from(self, b: Bounds, c: usize, splits: &[f32; shadow::MAX_CASCADES]) -> bool {
+        self.shades_from_to(b, depth_range(self.view, b), c, splits)
+    }
+
+    /// Whether the view shades from cascade `c` anywhere in `b` (a moved item's shadow, the
+    /// ground it can fall on), whose points lie from the view depth `near` to `far`: the
+    /// cascade is sampled where the view depth lies from the end of the cascade before, less
+    /// their blend band (`CASCADE_BLEND`; from the eye for the first, and from the eye too when
+    /// any cascade before has a gap, i.e. does not cover its whole slice with the map it was
+    /// drawn with, since a point one misses falls through to the next, which may miss it too),
+    /// up to the cascade's own split (scene.wgsl `cascades_shadow`); and only inside the view.
+    /// A shadow's reach is judged by its two ends (`parts_depth`), which lie closer together
+    /// in depth than the corners of the box round both.
+    fn shades_from_to(
+        self,
+        b: Bounds,
+        (near, far): (f32, f32),
+        c: usize,
+        splits: &[f32; shadow::MAX_CASCADES],
+    ) -> bool {
         let split = splits[c];
         let lo = if c == 0 || !self.sealed[c] {
             0.0
@@ -244,9 +260,88 @@ impl ShadeView {
         if outside(self.view_proj, b, false) {
             return false;
         }
-        let (near, far) = depth_range(self.view, b);
         far >= lo && near <= split
     }
+}
+
+/// A planar reflection of the frame as a view that shades from the cascades (`Renderer::reflection`):
+/// the camera's mirrored in a water plane, and the part of each of its slices it can shade.
+#[derive(Clone, Copy)]
+struct Reflection {
+    view: ShadeView,
+    /// The plane's height: the mirrored pass clips what lies below it.
+    height: f32,
+    /// Per cascade: a box round the reflection's slice (`mirrored_slice`).
+    slices: [Bounds; shadow::MAX_CASCADES],
+}
+
+impl Reflection {
+    /// The part of `b` the reflection can shade: `b` above its plane (none: all of `b` lies
+    /// under the water, where the mirrored pass clips it).
+    fn above(&self, b: Bounds) -> Option<Bounds> {
+        overlap(
+            b,
+            (
+                Vec3::new(f32::NEG_INFINITY, self.height, f32::NEG_INFINITY),
+                Vec3::splat(f32::INFINITY),
+            ),
+        )
+    }
+
+    /// The nearest and the farthest depth of the shadow of `was` in the reflection's view,
+    /// by its ends (`parts_depth`), of what lies above the plane.
+    fn depths(&self, parts: [Bounds; 2]) -> Option<(f32, f32)> {
+        reach_depths(self.view.view, parts, self.height)
+    }
+}
+
+/// The box round the part of a reflection's slice of cascade `c` that it can shade: the
+/// camera's slice (its frustum between the slice's two depths) mirrored in the water plane at
+/// `h`, and above the water (the mirrored pass clips what lies below it). `view` is the
+/// camera's mirrored (`mirror_matrix`). The maps are fitted to the camera's slices, not to
+/// these: a reflection's slice, the camera's mirrored, sticks out of its map, whose height
+/// over the water moves its centre as far (`Renderer::holds`).
+fn mirrored_slice(
+    view: Mat4,
+    proj: Mat4,
+    splits: &[f32; shadow::MAX_CASCADES],
+    c: usize,
+    h: f32,
+) -> Bounds {
+    let (tan_x, tan_y) = (1.0 / proj.x_axis.x, 1.0 / proj.y_axis.y);
+    let start = if c == 0 {
+        shadow::near_far(proj).0
+    } else {
+        splits[c - 1]
+    };
+    let inv = view.inverse();
+    let mut b: Option<Bounds> = None;
+    for d in [start, splits[c]] {
+        for (sx, sy) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            let p = inv.transform_point3(Vec3::new(sx * tan_x * d, sy * tan_y * d, -d));
+            b = Some(b.map_or((p, p), |s| union(s, (p, p))));
+        }
+    }
+    let (lo, hi) = b.unwrap_or((Vec3::ZERO, Vec3::ZERO));
+    (Vec3::new(lo.x, lo.y.max(h), lo.z), hi)
+}
+
+/// The box two boxes share, none when they do not.
+fn overlap(a: Bounds, b: Bounds) -> Option<Bounds> {
+    let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
+    (lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z).then_some((lo, hi))
+}
+
+/// Whether the light box of map `m` (an orthographic cascade: -1..1) holds all of `b`, two
+/// texels inside its edges: a receiver is looked up a normal offset of up to two texels away
+/// (scene.wgsl `cascade_shadow`).
+fn map_holds(m: Mat4, b: Bounds, resolution: u32) -> bool {
+    let (c, e) = ((b.0 + b.1) * 0.5, (b.1 - b.0) * 0.5);
+    let rows = m.transpose();
+    let p = m.transform_point3(c);
+    let slack = 4.0 / resolution.max(1) as f32;
+    p.x.abs() + e.dot(rows.x_axis.truncate().abs()) <= 1.0 - slack
+        && p.y.abs() + e.dot(rows.y_axis.truncate().abs()) <= 1.0 - slack
 }
 
 /// What `Renderer::render_part` draws of a frame.
@@ -2215,9 +2310,10 @@ pub struct Renderer {
     /// a fresh one): still sampled with their own matrix until `cascade_refresh` redraws them.
     cascade_stale: [bool; shadow::MAX_CASCADES],
     /// Where the moved items the cached far cascade was spared for can shade (`stale_moved`):
-    /// the union of their shadows' reach, from the far map's last draw. Each frame's views test
-    /// it (`far_dirty_sampled`); the frame one shades from it draws the far map again.
-    far_dirty: Option<Bounds>,
+    /// their own boxes and the boxes of the shadows they throw (`shadow_reach`), each the
+    /// union since the far map's last draw. Each frame's views test it (`far_dirty_sampled`),
+    /// at the depths of the two; the frame one shades from it draws the far map again.
+    far_dirty: Option<[Bounds; 2]>,
     /// How often the cached far cascade was drawn (for tests of what spares it).
     #[cfg(test)]
     far_draws: u32,
@@ -7361,7 +7457,7 @@ impl Renderer {
     ///
     /// * a cascade whose map as drawn (`cascade_rendered`; the cached far one) has the item in
     ///   its light-space bounds, before or after the move, and whose part of the view the item's
-    ///   shadow can be sampled in (`ShadeView::shades_from`), is marked `cascade_stale`: still
+    ///   shadow can be sampled in (`ShadeView::shades_from_to`), is marked `cascade_stale`: still
     ///   sampled with its own matrix, redrawn by `cascade_refresh`. The cascades before the
     ///   first one it casts into (`set_item_shadow_cascades`) never held it;
     /// * a middle map (not the first, not the cached far one) is drawn with the frame's view
@@ -7371,14 +7467,19 @@ impl Renderer {
     ///   not the far one. While the sun moves a stale middle map keeps its alternate frames,
     ///   and nothing is sealed through its gap;
     /// * a cascade (not the far one) a planar reflection of the frame shades the moved shadow
-    ///   from (`planar[..passes]`, the camera's mirrored view: no cascade after the first is
-    ///   sealed there) is marked too, whatever the camera's own view says of it: a floating
-    ///   mover above the view, seen in the water, keeps the maps its mirror image samples
-    ///   fresh;
-    /// * the cached far cascade, when the view spares it: the shadow's reach goes into
+    ///   from (`planar[..passes]`, the camera's mirrored view) is marked too, whatever the
+    ///   camera's own view says of it: a floating mover above the view, seen in the water, keeps
+    ///   the maps its mirror image samples fresh. A reflection seals as the camera's view does,
+    ///   judged on the shadow's own box (`reflected_from`): its slices are the camera's mirrored
+    ///   in the water, which the maps are not fitted to, so no cascade after the first is sealed
+    ///   in its view as a whole (`shade_view`), and a map before the cascade counts where its
+    ///   light box takes the part of the shadow that lies in the reflection's slice (`holds`);
+    ///   only through a map that lets that part pass is the cascade marked, or that map drawn
+    ///   this frame instead. While the sun moves nothing is sealed there either;
+    /// * the cached far cascade, when the views spare it: the shadow's reach goes into
     ///   `far_dirty`, and the frame one of its views samples it in draws the far map
-    ///   (`far_dirty_sampled`), so a clip that played behind the camera leaves no ghost once
-    ///   the camera turns;
+    ///   (`far_dirty_sampled`), a reflection under the same rule, so a clip that played behind
+    ///   the camera leaves no ghost once the camera turns;
     /// * the snow cover map (`snow_drawn`) when the item lies over its square, before or after.
     ///
     /// A skinned item (a posed character) is in neither the cached far cascade nor the snow
@@ -7396,11 +7497,16 @@ impl Renderer {
             return;
         }
         let light = (self.sun.direction + self.shadow_jitter).normalize();
-        // The lowest ground a shadow can fall on: the scene's bottom, or the endless ground's.
+        // The lowest ground a shadow can fall on: the scene's bottom, the endless ground's, or
+        // the sea's (its surface is shaded by the cascades too, sea.wgsl `sun_shadow`).
         let floor = self
             .scene_bounds
             .map_or(f32::INFINITY, |b| b.0.y)
-            .min(self.ground.map_or(f32::INFINITY, |g| g.height));
+            .min(self.ground.map_or(f32::INFINITY, |g| g.height))
+            .min(
+                self.sea()
+                    .map_or(f32::INFINITY, |s| s.level - s.wave_height_m),
+            );
         let last = cascades.count - 1;
         let cached = cascades.margin > 0.0;
         let mut view = self.shade_view(self.view, cascades);
@@ -7410,19 +7516,25 @@ impl Renderer {
         let mut cover: [bool; shadow::MAX_CASCADES] =
             std::array::from_fn(|c| self.covers_now(c, cascades, self.view));
         // The planar reflections of the frame (each its plane's height) shade the same maps
-        // with the camera's mirrored view, in which no cascade after the first is sealed
-        // (`shade_view`): a shadow one of them can sample from a cascade has it redrawn,
-        // whatever the camera's own view says of it.
-        let mut reflections = [None; water::MAX_PLANES as usize];
+        // with the camera's mirrored view, over the camera's slices mirrored in the plane
+        // (`Reflection`): a shadow one of them can sample from a cascade has it redrawn,
+        // whatever the camera's own view says of it, sealed as the camera's view is
+        // (`reflected_from`).
+        let mut reflections: [Option<Reflection>; water::MAX_PLANES as usize] =
+            [None; water::MAX_PLANES as usize];
         for (slot, &(_, h)) in reflections.iter_mut().zip(planar).take(passes) {
-            *slot = Some(self.shade_view(self.view * mirror_matrix(h), cascades));
+            *slot = Some(self.reflection(h, cascades));
         }
         let mut reached = std::mem::take(&mut self.reached);
         for &(before, after, from, skinned) in &reached {
             let Some(was) = before.zip(after).map(|(a, b)| union(a, b)) else {
                 continue;
             };
-            let shadow = shadow_reach(was, light, floor.min(was.0.y));
+            let ground = floor.min(was.0.y);
+            let thrown = shadow_thrown(was, light, ground);
+            let parts = [was, thrown];
+            let shadow = shadow_reach(was, light, ground);
+            let depths = parts_depth(self.view, parts);
             for c in from as usize..cascades.count {
                 let Some(m) = self.cascade_rendered[c] else {
                     continue;
@@ -7439,15 +7551,19 @@ impl Renderer {
                     // The far map is not drawn again on its own while the eye stays within its
                     // margin: what this view spares is kept for the views of the frames to
                     // come (`far_dirty_sampled`), and goes when the map is drawn all the same.
-                    self.far_dirty = Some(self.far_dirty.map_or(shadow, |d| union(d, shadow)));
+                    self.far_dirty = Some(match self.far_dirty {
+                        Some([w, t]) => [union(w, was), union(t, thrown)],
+                        None => [was, thrown],
+                    });
                 }
+                let shaded =
+                    self.shaded_from(&mut view, &mut cover, shadow, depths, c, &cascades.splits);
                 let reflected = c < last
                     && reflections
-                        .iter()
+                        .iter_mut()
                         .flatten()
-                        .any(|v| v.shades_from(shadow, c, &cascades.splits));
-                if reflected || self.shaded_from(&mut view, &mut cover, shadow, c, &cascades.splits)
-                {
+                        .any(|r| self.reflected_from(r, &mut cover, shadow, parts, c, cascades));
+                if shaded || reflected {
                     self.cascade_stale[c] = true;
                     if c < last && drawn_when_stale {
                         cover[c] = true;
@@ -7464,7 +7580,8 @@ impl Renderer {
     }
 
     /// Whether the camera's view shades from cascade `c` anywhere in `b`
-    /// (`ShadeView::shades_from`), judged with the cascades before it that cover their slice
+    /// (`ShadeView::shades_from_to`, at the depths `depths` of the shadow's ends, `parts_depth`),
+    /// judged with the cascades before it that cover their slice
     /// this frame (`cover`): in its own sampled range (all of them covering) it does, whatever
     /// the gaps; only through the gap of a middle map, that map is drawn this frame instead
     /// (`seal`) and nothing does: the cascade is still marked when the shadow lies in its own
@@ -7475,16 +7592,17 @@ impl Renderer {
         view: &mut ShadeView,
         cover: &mut [bool; shadow::MAX_CASCADES],
         b: Bounds,
+        depths: (f32, f32),
         c: usize,
         splits: &[f32; shadow::MAX_CASCADES],
     ) -> bool {
         view.sealed[c] = true;
-        if view.shades_from(b, c, splits) {
+        if view.shades_from_to(b, depths, c, splits) {
             return true;
         }
         // Only from below that range, through the gap of a middle map before it.
         view.sealed[c] = cover[..c].iter().all(|&j| j);
-        if !view.shades_from(b, c, splits) {
+        if !view.shades_from_to(b, depths, c, splits) {
             return false;
         }
         if !self.draws_stale_middle() {
@@ -7510,6 +7628,100 @@ impl Renderer {
         }
     }
 
+    /// The reflection of the frame in the water plane at `h`: its view (the camera's mirrored,
+    /// `mirror_matrix`; `shade_view`) and its slices (`mirrored_slice`).
+    fn reflection(&self, h: f32, cascades: &shadow::Cascades) -> Reflection {
+        let view = self.view * mirror_matrix(h);
+        Reflection {
+            view: self.shade_view(view, cascades),
+            height: h,
+            slices: std::array::from_fn(|c| {
+                mirrored_slice(view, self.proj, &cascades.splits, c, h)
+            }),
+        }
+    }
+
+    /// The light matrix of cascade `c`'s map as it is this frame: the frame's for the near
+    /// one and for a middle map drawn this frame (`middle_drawn`), else the one it was last
+    /// drawn with (sampled still).
+    fn frame_map(&self, c: usize, cascades: &shadow::Cascades) -> Mat4 {
+        match self.cascade_rendered[c] {
+            Some(m) if c > 0 && !self.middle_drawn(c, cascades.count, self.cascade_stale[c]) => m,
+            _ => cascades.view_proj[c],
+        }
+    }
+
+    /// Whether cascade `j`'s map, as it is this frame (`frame_map`), takes every point of `b`
+    /// that lies in the reflection `r`'s slice `j`: such a point shades from map `j` or one
+    /// before it, and falls through to no later cascade (scene.wgsl `cascades_shadow`). Nothing
+    /// of `b` in the slice: held. Asked of the shadow's own box, not of the slice: the maps are
+    /// fitted to the camera's slices, and a reflection's slice is the camera's mirrored in the
+    /// water, which sticks out of them.
+    fn holds(&self, r: &Reflection, j: usize, b: Bounds, cascades: &shadow::Cascades) -> bool {
+        overlap(b, r.slices[j]).is_none_or(|part| {
+            map_holds(
+                self.frame_map(j, cascades),
+                part,
+                self.quality.shadow_resolution,
+            )
+        })
+    }
+
+    /// Whether the reflection `r` shades from cascade `c` anywhere in the shadow of `parts`
+    /// (`ShadeView::shades_from_to`, at the depths of its ends above the plane,
+    /// `Reflection::depths`), judged with the cascades before it that take its part (`holds`),
+    /// as `shaded_from` judges the camera's view: in its own sampled range it does, whatever
+    /// the gaps; only from below that range, through a map that lets the shadow's part pass,
+    /// every such map is drawn this frame in its place (`cascade_stale`: the map is made for
+    /// the camera, and covers the camera's slice from then on, `cover`) where the frame's map
+    /// takes that part too, and `c` is not marked. Where it would not, the gap stays open for
+    /// the reflection and `c` is marked, as it always was. While the sun moves nothing is
+    /// sealed through a gap (`draws_stale_middle`): the cascade is marked.
+    fn reflected_from(
+        &mut self,
+        r: &mut Reflection,
+        cover: &mut [bool; shadow::MAX_CASCADES],
+        b: Bounds,
+        parts: [Bounds; 2],
+        c: usize,
+        cascades: &shadow::Cascades,
+    ) -> bool {
+        let Some(depths) = r.depths(parts) else {
+            return false;
+        };
+        let splits = &cascades.splits;
+        r.view.sealed[c] = (0..c).all(|j| self.holds(r, j, b, cascades));
+        if r.view.shades_from_to(b, depths, c, splits) {
+            return true;
+        }
+        // Only from below that range, through the maps before it that let `b`'s parts pass.
+        r.view.sealed[c] = false;
+        if !r.view.shades_from_to(b, depths, c, splits) {
+            return false;
+        }
+        if !self.draws_stale_middle() {
+            return true;
+        }
+        // A part the frame's map would not take either lies outside every map that frame can
+        // draw for its slice (the near one is the frame's already): the gap stays.
+        let resolution = self.quality.shadow_resolution;
+        let open = (0..c).any(|j| {
+            overlap(b, r.slices[j])
+                .is_some_and(|part| !map_holds(cascades.view_proj[j], part, resolution))
+        });
+        if open {
+            return true;
+        }
+        for j in 1..c {
+            if !self.holds(r, j, b, cascades) {
+                self.cascade_stale[j] = true;
+                cover[j] = true;
+            }
+        }
+        r.view.sealed[c] = true;
+        false
+    }
+
     /// Whether `cascade_refresh` draws a stale middle map this frame: the sun stands still and
     /// lights the scene (while it moves, a stale middle map keeps its alternate frames; unlit,
     /// nothing draws).
@@ -7524,7 +7736,8 @@ impl Renderer {
         // A cascade drawn this frame covers the slice of the camera's view (the first, one
         // without a map, a middle one of this frame: `covers_now`), which says nothing of a
         // mirrored view's slices: for any other view no cascade after the first is sealed (its
-        // sampled range reaches down to the eye).
+        // sampled range reaches down to the eye). A reflection's view is sealed per shadow
+        // where the maps take it (`reflected_from`, `far_dirty_sampled`).
         let own = view == self.view;
         for (k, s) in sealed.iter_mut().enumerate().take(cascades.count).skip(1) {
             *s = own && (0..k).all(|j| self.covers_now(j, cascades, view));
@@ -7588,7 +7801,10 @@ impl Renderer {
     /// Whether one of this frame's views shades from the far cascade anywhere in `far_dirty`:
     /// the camera's view, or a planar reflection's (`planar[..passes]`: each its plane's
     /// height; the scene mirrored in it is shaded from the same cascades, at other view
-    /// depths).
+    /// depths, by the shadow's two ends and only above its plane), each judged with the
+    /// cascades before the far one that cover its slice this frame, the reflection's where they
+    /// take `far_dirty`'s part in its slices (`holds`). No gap is closed here (`stale_moved`
+    /// may have closed one): the far map is drawn that frame.
     fn far_dirty_sampled(
         &self,
         cascades: &shadow::Cascades,
@@ -7600,12 +7816,23 @@ impl Renderer {
         };
         let last = cascades.count - 1;
         let splits = &cascades.splits;
-        self.shade_view(self.view, cascades)
-            .shades_from(dirty, last, splits)
-            || planar[..passes].iter().any(|&(_, h)| {
-                self.shade_view(self.view * mirror_matrix(h), cascades)
-                    .shades_from(dirty, last, splits)
-            })
+        let all = union(dirty[0], dirty[1]);
+        let view = self.shade_view(self.view, cascades);
+        if view.shades_from_to(all, parts_depth(self.view, dirty), last, splits) {
+            return true;
+        }
+        planar[..passes].iter().any(|&(_, h)| {
+            let r = self.reflection(h, cascades);
+            let Some(above) = r.above(all) else {
+                return false;
+            };
+            let Some(depths) = r.depths(dirty) else {
+                return false;
+            };
+            let mut view = r.view;
+            view.sealed[last] = (0..last).all(|j| self.holds(&r, j, all, cascades));
+            view.shades_from_to(above, depths, last, splits)
+        })
     }
 
     /// Drops every shadow cache: the scene changed, the window was resized, the quality or the
@@ -8290,18 +8517,49 @@ fn transform_bounds(m: Mat4, b: Bounds) -> Bounds {
         .unwrap_or(b)
 }
 
-/// Where the shadow of what lies in `b` can be sampled: `b`, and the paths of its corners away
-/// from the sun (`light` points to it) down to `floor`, the lowest ground: every point a
-/// corner can shade lies in there, and no receiver outside it is in `b`'s shadow. The ground
-/// goes on past the scene's bounds (the endless ground), so the paths are not cut at them: at
-/// 2 degrees a 5 m post casts 140 m. A sun lower than `HORIZON_SUN` is taken at it, so the
-/// paths end on the floor and stay finite.
-fn shadow_reach(b: Bounds, light: Vec3, floor: f32) -> Bounds {
+/// Where the shadow of what lies in `b` lands: the box round the points where `b`'s corners'
+/// paths away from the sun (`light` points to it) meet `floor` (a corner at or under the
+/// floor lands where it is). `shadow_reach` is this and `b`; every receiver of the shadow lies
+/// in their hull, and along each path the view depth lies between its ends' (`parts_depth`).
+fn shadow_thrown(b: Bounds, light: Vec3, floor: f32) -> Bounds {
     let light = Vec3::new(light.x, light.y.max(HORIZON_SUN), light.z).normalize();
-    corners(b).into_iter().fold(b, |out, c| {
-        let p = c - light * ((c.y - floor) / light.y).max(0.0);
-        union(out, (p, p))
-    })
+    corners(b)
+        .into_iter()
+        .map(|c| c - light * ((c.y - floor) / light.y).max(0.0))
+        .map(|p| (p, p))
+        .reduce(union)
+        .unwrap_or(b)
+}
+
+/// The nearest and the farthest view depth (`depth_range`) of a shadow's two ends, the caster
+/// and the shadow it throws (`shadow_reach`): the box round both over-estimates where the top
+/// of one and the far end of the other are apart in depth.
+fn parts_depth(view: Mat4, [was, thrown]: [Bounds; 2]) -> (f32, f32) {
+    let (a, b) = (depth_range(view, was), depth_range(view, thrown));
+    (a.0.min(b.0), a.1.max(b.1))
+}
+
+/// `parts_depth` in a view that shades only what lies above `above` (a planar reflection:
+/// the mirrored pass clips what lies below its plane): an end under it is left out; `None`
+/// when both are.
+fn reach_depths(view: Mat4, [was, thrown]: [Bounds; 2], above: f32) -> Option<(f32, f32)> {
+    [was, thrown]
+        .into_iter()
+        .filter_map(|b| {
+            let lo = Vec3::new(b.0.x, b.0.y.max(above), b.0.z);
+            let inside = lo.x <= b.1.x && lo.y <= b.1.y && lo.z <= b.1.z;
+            inside.then(|| depth_range(view, (lo, b.1)))
+        })
+        .reduce(|a, c| (a.0.min(c.0), a.1.max(c.1)))
+}
+
+/// Where the shadow of what lies in `b` can be sampled (`shadow_thrown` and `b` in one box): every
+/// point a corner can shade lies in there, and no receiver outside it is in `b`'s shadow. The
+/// ground goes on past the scene's bounds (the endless ground), so the paths are not cut at
+/// them: at 2 degrees a 5 m post casts 140 m. A sun lower than `HORIZON_SUN` is taken at it, so
+/// the paths end on the floor and stay finite.
+fn shadow_reach(b: Bounds, light: Vec3, floor: f32) -> Bounds {
+    union(b, shadow_thrown(b, light, floor))
 }
 
 /// The nearest and the farthest view depth of a box: metres along the view axis, what the
@@ -11843,6 +12101,26 @@ mod tests {
         assert!(reach.0.y.abs() < 1e-5, "down to the floor: {:?}", reach.0);
         assert!((reach.0.z + 4.0).abs() < 1e-5, "{reach:?}");
         assert_eq!((reach.1.x, reach.1.y, reach.1.z), (1.0, 3.0, 1.0));
+        // The shadow on the floor alone: a flat box there, from under the box to where the top
+        // corners land; the caster and it make the reach.
+        let thrown = shadow_thrown(b, light, 0.0);
+        for (got, want) in [
+            (thrown.0.x, -1.0),
+            (thrown.0.y, 0.0),
+            (thrown.0.z, -4.0),
+            (thrown.1.x, 1.0),
+            (thrown.1.y, 0.0),
+            (thrown.1.z, 0.0),
+        ] {
+            assert!((got - want).abs() < 1e-5, "{thrown:?}");
+        }
+        assert_eq!(union(b, thrown), reach);
+        // Straight down: a flat box on the floor under it.
+        assert_eq!(
+            shadow_thrown(b, Vec3::Y, 0.0),
+            (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0))
+        );
+        assert_eq!(union(b, shadow_thrown(b, Vec3::Y, 0.0)), down);
         // A floor 10 m lower: the paths are longer.
         let reach = shadow_reach(b, light, -10.0);
         assert!((reach.0.z + 14.0).abs() < 1e-5, "{reach:?}");
