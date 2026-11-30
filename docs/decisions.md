@@ -3,6 +3,68 @@
 What was decided for VisionCraft, why, what was rejected instead, and when to look at it again.
 One dated section per decision, newest first.
 
+## Mesh arenas grow by copy only while they are small, and a host can reserve their room
+
+*Decided 30 November 2026 (v16).*
+
+**What.** Three things about the mesh arenas (`batch.rs` `MeshRanges`, `Renderer::arenas`).
+
+*(a) An arena grows by copy only up to `ARENA_COPY_LIMIT`* (2 097 152 vertices, 88 MiB of vertex
+data at 44 bytes each). From its floor of 65 536 it doubles as before, copying what it holds
+into the larger buffers. Once the capacity it would grow to passes the limit, the full arena
+stays as it is and `Renderer::place` starts a new one beside it, with the larger of the mesh's
+own need and the last arena's capacity (within the device's largest buffer, as always). Nothing
+large is ever copied and no mesh moves. The new arena gets its weight buffer, and its skin
+stream when its first skinned mesh arrives, like any other. A growth that only enlarges the
+index room copies the index buffer alone.
+
+*(b) `Renderer::reserve_meshes(vertices, indices)`* tells the renderer how much is still
+coming. When the last arena's free room is short of either, arenas sized to the request start
+before anything is uploaded (each at the device's largest buffer; a larger request is split
+evenly over as many as it needs), and nothing is copied. A second call counts the room the
+first one made, so a host that knows its scene's size (GameCraft's project open) calls it once,
+before the uploads. VisionCraft's own scenes need not call it.
+
+*(c) Within a pipeline the batches draw by arena, nearest first within it* (`Batches::emit`).
+Before, they drew by distance alone, so with several arenas the meshes of two arenas alternated
+and nearly every draw switched: the town of the renderer's bench issued 472 calls in a frame
+with five arenas, 1 868 arena binds. A switch is four buffer binds and ends an indirect run;
+with the arena first in the order it happens once a pipeline (20 calls, 60 binds). Front to
+back is kept inside an arena: the depth pre-pass shades cheaply what it overdraws there, and
+the forward pass keeps its early depth rejection.
+
+**Why.** GameCraft's town (300 roads of 8 km, 50 000 houses, an 8 km terrain) measured about
+3.5 s of its 8.9 s first scene in mesh upload and named the arena's doubling: every doubling
+makes new vertex, index and weight buffers and copies all they hold in a submitted encoder, up
+to about 1.4 GB, twice. A large `ARENA_FLOOR` (2^25 vertices, in a scratch copy) took 2.0-2.8 s
+off its roads, terrain and far meshes, but a garden would then pay 1.7 GB of buffers for its
+first mesh. Copying only while small leaves a small world at what it used before, and takes
+the large copies from a large one: in the renderer's bench (`bench_uploads`: the town as
+GameCraft uploads it, 8.4 Mi vertices) the uploads copy 138 MB where the growth by copy copied
+1.80 GB, and nothing with the hint; a small world of 2 000 meshes copies 0.26 MB instead of
+3.7 MB (its index room outgrew the first arena once). The new arena takes the last one's
+capacity, not twice it: doubling along the list would hold nearly twice what the in-place
+doubling held for a scene just above a power of two (62 Mi vertices of buffers for 33 Mi and
+one vertex).
+
+The measurement also says what this does not do. On the build server's llvmpipe the wall time
+of the uploads did not follow the bytes: 1.80 GB of buffer copies costs 0.7-0.9 s there and
+overlaps the packing and the writes, so the town's uploads took 1.5-1.6 s before and after,
+with or without the hint.
+
+**Rejected.** A large `ARENA_FLOOR`. Doubling across the list (each new arena twice the last).
+Sorting by arena alone. An arena a mesh, or a type (a bind a mesh: thousands of calls in the
+browser). Copying what an arena holds rather than the whole old buffer (a growth is triggered
+by fullness: less than a mesh is gained).
+
+**Revisit when** GameCraft measures this build: if its first scene still spends seconds in
+upload, time the growths' allocations and submissions apart from the copies and from the
+writes, in its own (WASM) build. A device whose `max_buffer_size` is below the limit grows by
+copy to the cap and starts a new arena, as before. Meshes with many indices a vertex (terrain:
+six) have index-only growths that the vertex limit does not bound. A host that over-reserves
+keeps the difference allocated (the last arena could give unused room back once its uploads
+end). A single mesh past 2 Mi vertices makes every later arena its size.
+
 ## Skinning reads its joint palettes in the vertex stage, and poses normals as it poses positions
 
 *Decided 30 November 2026 (v14), written down on the lane's review (v14c).*
