@@ -6,7 +6,8 @@
 @group(1) @binding(1) var depth_1x: texture_depth_2d;
 
 fn linearize(d: f32) -> f32 {
-    if d >= 1.0 {
+    // The one read of the depth buffer's own far value.
+    if at_far(d) {
         return SKY_DEPTH;
     }
     return linear_depth_of(d);

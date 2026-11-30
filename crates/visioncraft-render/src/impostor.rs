@@ -196,6 +196,9 @@ impl Baker {
                 "fs_bake",
                 &bake_layout,
                 &crate::vertex_layouts(false),
+                // The bake's depth buffer is standard Z: an orthographic view of the impostor
+                // (impostor.wgsl `vs_bake`), cleared to 1.0 and tested with `Less` below,
+                // whatever the camera's depth buffer does.
                 Some(crate::depth_state(
                     true,
                     wgpu::CompareFunction::Less,
@@ -459,6 +462,7 @@ impl Baker {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("impostor bake"),
                 color_attachments: &[attach(&a), attach(&n)],
+                // Standard Z (cleared to 1.0): the orthographic bake, not the camera's buffer.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &state.depth,
                     depth_ops: Some(wgpu::Operations {
