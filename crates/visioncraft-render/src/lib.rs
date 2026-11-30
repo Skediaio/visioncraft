@@ -4682,17 +4682,18 @@ impl Renderer {
 
     pub fn set_instances(&mut self, id: ItemId, instances: &[Mat4]) {
         let n = instances.len() as u32;
-        let Some(mut item) = self.items.get_mut(id.0 as usize).and_then(Option::take) else {
-            return;
-        };
         // The last row but the wind's frequency (x's w) is spare: gathered instances carry their
-        // material and mesh there (`Gather`).
+        // material and mesh there (`Gather`). Checked before the item is taken out below, so a
+        // panic leaves the item in place.
         assert!(
             instances
                 .iter()
                 .all(|m| m.y_axis.w == 0.0 && m.z_axis.w == 0.0 && m.w_axis.w == 1.0),
             "instance matrices must be affine (last row 0, 0, 0, 1)"
         );
+        let Some(mut item) = self.items.get_mut(id.0 as usize).and_then(Option::take) else {
+            return;
+        };
         // More than its range holds: a new range, or (none left) a larger pool.
         let mut repack = false;
         if n > item.cap {
@@ -4792,13 +4793,13 @@ impl Renderer {
                 // which an instance whose matrix was there before keeps the palette of the one
                 // that stood there (an instance is its matrix, as above), wherever the sort put
                 // it; only the others are at identity.
-                let Some(mut before) = item.palette.take() else {
+                let Some(before) = item.palette.take() else {
                     unreachable!("skinned")
                 };
                 self.palettes
                     .ranges
                     .release(before.block.first, before.block.count);
-                let mut taken = vec![false; old.len()];
+                let taken = vec![false; old.len()];
                 let carried: Vec<Option<usize>> = item
                     .transforms
                     .iter()
