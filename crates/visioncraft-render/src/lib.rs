@@ -8,7 +8,9 @@
 //!    192x108, atmosphere.rs), the ambient SH (`Rgba32Float` 9x1, copied into
 //!    the globals) and, two mips per frame, the environment cube
 //!    (`Rgba16Float` 64^2 x 6 faces x 6 mips, prefiltered per roughness)
-//! 1. shadow cascades, depth only, `Depth32Float` 2D array (one layer each);
+//! 1. shadow cascades, depth only, `Depth32Float` 2D array (one layer each),
+//!    standard Z like every map the renderer makes for itself (the snow cover
+//!    map, the impostor bakes: cleared to 1, `Less`);
 //!    cutout materials alpha-test, glass stipples, wind animates (not in the
 //!    cached far cascade); with 3+ cascades the middle ones alternate frames.
 //!    A moving sun (`set_sun`) keeps every cascade's map and matrix and marks them stale: the
@@ -18,8 +20,9 @@
 //!    playing) make stale only the maps their old or new shadow can be sampled in and the snow
 //!    cover map over them (`stale_moved`). Only a scene change, a resize or a quality or
 //!    distance change drops the caches (`invalidate_shadows`)
-//! 2. depth pre-pass, `Depth32Float` (4x MSAA when enabled); cutout
-//!    materials write their coverage through the sample mask
+//! 2. depth pre-pass, `Depth32Float` (4x MSAA when enabled), the camera's
+//!    reversed-Z buffer (cleared to 0, the near plane at 1: "Depth" below);
+//!    cutout materials write their coverage through the sample mask
 //! 3. depth resolve: sample 0 -> linear view depth, `R32Float`
 //! 4. AO + contact shadows at half (ULTRA: full) render size, `Rg8Unorm`, depth-aware blur (H, V)
 //! 5. planar reflections of water (when enabled): the visible water surfaces
@@ -28,12 +31,14 @@
 //!    `Quality::water_planes` of them each draw the scene mirrored about
 //!    their height into one layer of an `Rgba16Float` array at render size /
 //!    divisor (coarser LODs, no screen-space effects, scissored to where the
-//!    plane shows), over one `Depth32Float` cleared per pass. Every other
+//!    plane shows), over one `Depth32Float` cleared per pass (reversed-Z too,
+//!    through the same `write_globals`). Every other
 //!    water surface reflects the opaque scene of the frame along its
 //!    reflected ray when `screen_reflections` is on, else the environment
 //!    cube (step 6)
 //! 6. forward PBR, `Rgba16Float` (MSAA, resolved into a 1x target): opaque
-//!    and cutout geometry (cutout with an Equal depth test), the infinite
+//!    and cutout geometry over the pre-pass's depth (cutout with an Equal depth
+//!    test), the infinite
 //!    ground, the sky, then glass, water and alpha-blended materials sorted
 //!    back to front (not in the depth pre-pass, so not in AO and not
 //!    depth-writing); distance haze on everything
@@ -49,6 +54,20 @@
 //! 11. plan underlays (`set_underlays`): flat, unlit images alpha-blended onto the output,
 //!     depth-tested against the scene
 //! 12. overlay lines and points, alpha-blended onto the output (`Rgba8UnormSrgb`)
+//!
+//! Depth: the camera's depth buffers are reversed-Z on `Depth32Float` (0 at the far
+//! plane, 1 at the near one, cleared to `FAR_DEPTH`, tested with `Greater` and
+//! `GreaterEqual`), so they tell two surfaces apart by about 2^-24 x their distance
+//! from the eye at any near plane (`depth_resolution`), where a standard buffer loses
+//! that with distance^2 / near. A host may draw from 1 cm from the eye with an
+//! infinite far plane through them (`perspective` without a far plane). `set_camera`
+//! still takes a standard projection with depth 0..1: the renderer keeps it for its
+//! own work (culling, the shadow cascades' near and far planes, the water ranking,
+//! LOD) and gives the GPU the reversed copy (`projection::reverse_z`). The shaders
+//! reach the buffer through `FAR_DEPTH` and four helpers (common.wgsl), and the
+//! linear depth the screen-space passes read is the same as before. The pixel ray
+//! through a point of the screen (`ndc_ray`) comes from the projection, so the sky
+//! does not move with the near plane when the eye is kilometres from the origin.
 //!
 //! Skinning (`add_skinned_item`): a mesh with `Mesh::skin` is posed by a joint palette per
 //! instance, `P[j] = G[j] * IBM[j]` (the joint's posed model-space transform times its inverse
@@ -2900,6 +2919,14 @@ impl Renderer {
     /// `orthographic_rh`, recognised from the matrix), and the eye position
     /// in world space (orthographic: any point on the view axis in front of
     /// the scene; it centres the ground backdrop).
+    ///
+    /// The depth buffer is reversed-Z whatever the projection: it stores the
+    /// depth the other way round, about 2^-24 x the distance from the eye at any
+    /// near plane (`depth_resolution`), so a near plane of 1 cm costs the far
+    /// world nothing. A near plane under about 5 cm wants the infinite far
+    /// plane (`perspective` with no far plane, `Mat4::perspective_infinite_rh`):
+    /// with a finite one the wider the ratio far / near, the worse the matrix
+    /// rounds.
     pub fn set_camera(&mut self, view: Mat4, proj: Mat4, position: Vec3) {
         self.view = view;
         self.proj = proj;
