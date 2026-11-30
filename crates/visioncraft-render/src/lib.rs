@@ -2133,8 +2133,9 @@ pub struct Renderer {
     /// Batched draws go through the indirect buffer (the device's `INDIRECT_FIRST_INSTANCE`):
     /// else each is a direct draw of the same arguments (`record`). A test switches it off.
     multi_draw: bool,
-    /// The static meshes' vertex and index buffers: one arena until it is full at the device's
-    /// `max_buffer_size`, then one more (`batch::MeshRanges` says which mesh lies where).
+    /// The static meshes' vertex and index buffers: one arena until it is full, then one more
+    /// beside it (`batch::MeshRanges` says which mesh lies where). The first grows by copy while
+    /// it stays within `batch::ARENA_COPY_LIMIT` and at the device's `max_buffer_size`.
     arenas: Vec<batch::MeshArena>,
     mesh_ranges: batch::MeshRanges,
     /// Buffer binds of the arenas in `record` since the renderer was made: four per arena a pass
@@ -3650,48 +3651,67 @@ impl Renderer {
     }
 
     /// Where a mesh of `vertices` vertices and `indices` indices goes: a free range of an arena;
-    /// else the last arena grows (its meshes keep their place: what it holds is copied in front
-    /// of the larger buffers, in an encoder submitted here, before any frame draws with it);
-    /// else a further arena, once that one is at the device's largest buffer.
+    /// else the last arena grows while it stays within `batch::ARENA_COPY_LIMIT` (its meshes keep
+    /// their place: what it holds is copied in front of the larger buffers, in an encoder
+    /// submitted here, before any frame draws with it); else a further arena starts beside it,
+    /// with nothing copied (`batch::MeshRanges::growth`).
     fn place(&mut self, vertices: u32, indices: u32) -> Result<batch::Placement, String> {
         if let Some(p) = self.mesh_ranges.alloc(vertices, indices) {
             return Ok(p);
         }
-        let max_buffer = self.device.limits().max_buffer_size;
-        let max = [(max_buffer / VERTEX_STRIDE) as u32, (max_buffer / 4) as u32];
-        let last = self.mesh_ranges.len().checked_sub(1);
-        let (arena, capacity) = match last.and_then(|i| {
-            self.mesh_ranges
-                .grow(i, vertices, indices, max)
-                .map(|c| (i, c))
-        }) {
-            Some(grown) => grown,
-            None => {
-                if vertices > max[0] || indices > max[1] {
-                    return Err(format!(
-                        "a mesh of {vertices} vertices and {indices} indices is larger than the device's largest buffer"
-                    ));
-                }
-                let i = self.mesh_ranges.push();
-                let capacity = self
-                    .mesh_ranges
-                    .grow(i, vertices, indices, max)
-                    .expect("a new arena takes the mesh");
-                (i, capacity)
+        match self
+            .mesh_ranges
+            .growth(vertices, indices, Self::arena_caps(&self.device))?
+        {
+            batch::Growth::Copy(capacity) => {
+                let last = self.mesh_ranges.len() - 1;
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                self.arenas[last].grow(&self.device, &mut encoder, capacity);
+                self.mesh_ranges.set_capacity(last, capacity.0, capacity.1);
+                self.queue.submit([encoder.finish()]);
             }
-        };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        if let Some(a) = self.arenas.get_mut(arena) {
-            a.grow(&self.device, &mut encoder, capacity);
-        } else {
-            self.arenas
-                .push(batch::MeshArena::new(&self.device, capacity, VERTEX_STRIDE));
+            batch::Growth::New(capacity) => self.start_arena(capacity),
         }
-        self.mesh_ranges.set_capacity(arena, capacity.0, capacity.1);
-        self.queue.submit([encoder.finish()]);
         self.mesh_ranges
             .alloc(vertices, indices)
             .ok_or_else(|| "no room in the arena that was just made for it".into())
+    }
+
+    /// How many vertices ([`VERTEX_STRIDE`] bytes each) and indices (four bytes each) the
+    /// device's largest buffer holds: an arena's caps.
+    fn arena_caps(device: &wgpu::Device) -> [u32; 2] {
+        let max_buffer = device.limits().max_buffer_size;
+        [(max_buffer / VERTEX_STRIDE) as u32, (max_buffer / 4) as u32]
+    }
+
+    /// A further arena with `capacity` (vertices, indices): its buffers made, nothing in them.
+    fn start_arena(&mut self, capacity: (u32, u32)) {
+        let i = self.mesh_ranges.push();
+        self.arenas
+            .push(batch::MeshArena::new(&self.device, capacity, VERTEX_STRIDE));
+        self.mesh_ranges.set_capacity(i, capacity.0, capacity.1);
+    }
+
+    /// A hint that `vertices` vertices and `indices` indices more are coming (`add_mesh`,
+    /// `add_terrain_chunk`). When the last arena's free room is short of either, arenas start
+    /// for the request, sized to it (each at the device's largest buffer: a larger request is
+    /// split evenly over as many as it needs), and nothing is copied: the meshes to come find
+    /// room, so no growth copies what is already there. A request the free room covers starts
+    /// none, so a second call counts the room the first one made: a host that knows its scene's
+    /// size (GameCraft's project open) calls it once, before the uploads; VisionCraft's own
+    /// scenes need not. Room nobody takes stays allocated: an over-estimate costs its whole
+    /// difference, and what the uploads need past it grows as usual.
+    pub fn reserve_meshes(&mut self, vertices: u64, indices: u64) {
+        let max_buffer = self.device.limits().max_buffer_size;
+        let caps = [
+            (max_buffer / VERTEX_STRIDE).min(u64::from(u32::MAX)),
+            (max_buffer / 4).min(u64::from(u32::MAX)),
+        ];
+        for i in self.mesh_ranges.reserve(vertices, indices, caps) {
+            let capacity = self.mesh_ranges.capacity(i);
+            self.arenas
+                .push(batch::MeshArena::new(&self.device, capacity, VERTEX_STRIDE));
+        }
     }
 
     /// A terrain chunk: a mesh (add it with `add_item` and any material,
@@ -15615,9 +15635,10 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
 
     /// Meshes for three times `batch::ARENA_COPY_LIMIT` vertices start further arenas instead of
     /// growing the first one by copy: the uploads copy no more than the growths within the
-    /// limit, every mesh still draws, and the picture is the one of the same meshes in a single
-    /// arena (`reserve_meshes` first), which is what the growth by copy drew before. (Before:
-    /// one arena doubled up to 8 Mi vertices, copying its buffers whole at every doubling.)
+    /// limit, every mesh still draws, and the picture is the one of the same meshes with their
+    /// room reserved first (no copy at all, and no arena started once the uploads began), which
+    /// is what the growth by copy drew before. (Before: one arena doubled to the device's
+    /// largest buffer, 6 100 805 vertices on llvmpipe, and a second one: 1.35 GB copied.)
     #[test]
     fn meshes_past_the_copy_limit_start_a_further_arena_instead_of_copying() {
         let (device, queue) = pollster::block_on(headless_device()).expect("device");
@@ -15625,40 +15646,79 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         // holds exactly 128 meshes and the field is three arenas' worth.
         let (meshes, tiles) = (384u32, 4096u32);
         assert_eq!(meshes * tiles * 4, 3 * batch::ARENA_COPY_LIMIT);
+        let (vertices, indices) = (u64::from(meshes * tiles * 4), u64::from(meshes * tiles * 6));
+        // The same meshes with their room reserved first.
+        let mut reserved = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        field_camera(&mut reserved, tiles, meshes);
+        reserved.reserve_meshes(vertices, indices);
+        let (copied, past) = batch::copied_bytes();
+        let arenas = reserved.mesh_ranges.len();
+        tile_field(&mut reserved, meshes, tiles);
+        let (now, now_past) = batch::copied_bytes();
+        assert_eq!(
+            (now - copied, now_past - past),
+            (0, 0),
+            "a reserved scene copies nothing"
+        );
+        assert_eq!(
+            reserved.mesh_ranges.len(),
+            arenas,
+            "and starts no arena later"
+        );
+        let (sizes, bytes) = arena_state(&reserved);
+        eprintln!("reserved: {sizes:?} ({bytes} bytes)");
+        assert_eq!(
+            sizes.iter().map(|(v, _)| u64::from(*v)).sum::<u64>(),
+            vertices,
+            "sized to the request"
+        );
+        let reference = settled(&mut reserved, &device, &queue, "limit-reserved");
+        // Without the hint, as VisionCraft's own scenes upload.
         let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
         field_camera(&mut r, tiles, meshes);
         let before = batch::copied_bytes();
         let made = tile_field(&mut r, meshes, tiles);
-        let copied = batch::copied_bytes() - before;
+        let after = batch::copied_bytes();
+        let (copied, past) = (after.0 - before.0, after.1 - before.1);
         let (arenas, bytes) = arena_state(&r);
         eprintln!(
-            "arenas {arenas:?} ({bytes} bytes), {copied} bytes copied, the device's largest buffer {}",
+            "arenas {arenas:?} ({bytes} bytes), {copied} bytes copied, {past} of it by growths past the limit; the device's largest buffer {}",
             device.limits().max_buffer_size
         );
         let picture = settled(&mut r, &device, &queue, "limit-plain");
         let stats = r.stats();
         let (draws, calls, triangles) = pass_of(&stats, "forward");
+        let (_, reserved_calls, reserved_triangles) = pass_of(&reserved.stats(), "forward");
         eprintln!(
-            "forward: {draws} draws in {calls} calls, {triangles} triangles, {} arena binds a frame",
+            "forward: {draws} draws in {calls} calls, {triangles} triangles, {} arena binds a frame (reserved: {reserved_calls} calls)",
             r.arena_binds.get()
         );
-        // Every growth by copy ends within the limit, so all of them together copy less than
-        // the vertex and weight buffers of every size up to it (a geometric sum) and twice as
-        // many index bytes: the limit's 60 bytes a vertex. The growth to four times the limit
-        // alone copies more.
-        let budget = u64::from(batch::ARENA_COPY_LIMIT) * (VERTEX_STRIDE + batch::WEIGHT_BYTES + 8);
+        // No growth by copy ends past the limit, and as each copies buffers smaller than what
+        // the arenas hold at the end (a geometric sum, the index side apart), a scene's uploads
+        // never copy more than its own buffers. Before: 1 353 759 236 bytes copied for 400 MB
+        // of arenas, 1 125 MB of it by the growths to 4 Mi vertices and to the device's cap.
+        assert_eq!(past, 0, "bytes copied by growths past the limit");
         assert!(
-            copied <= budget,
-            "{copied} bytes copied for 3 x the limit in vertices, the budget {budget}"
+            copied <= bytes,
+            "{copied} bytes copied for {bytes} bytes of arenas"
         );
-        assert!(arenas.len() >= 3, "arenas {arenas:?}");
+        assert!(
+            arenas.len() >= 3,
+            "a full arena at the limit is left for a new one: {arenas:?}"
+        );
         assert!(
             arenas.iter().all(|(v, _)| *v <= batch::ARENA_COPY_LIMIT),
             "no arena grows past the limit: {arenas:?}"
         );
+        assert_eq!(made.len(), meshes as usize);
         assert_eq!(draws, meshes, "every mesh draws once");
         assert_eq!(triangles, u64::from(meshes) * u64::from(tiles) * 2);
-        assert_eq!(made.len(), meshes as usize);
+        assert_eq!(reserved_triangles, triangles);
+        assert_same_picture(
+            &picture,
+            &reference,
+            "the same meshes in arenas grown along the way draw as with their room reserved",
+        );
     }
 
     /// GameCraft's town as the renderer gets it: 300 roads of 8 km x 6 m, a quad every 4 m, in
@@ -15730,14 +15790,28 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
             .collect()
     }
 
-    /// A renderer with `meshes` uploaded and nothing else: how long the uploads took (to the
-    /// queue's last copy done), what the growths copied, the arenas and their bytes.
+    /// The vertices and indices of `meshes` together.
+    fn totals(meshes: &[demo::MeshData]) -> (u64, u64) {
+        meshes.iter().fold((0u64, 0u64), |(v, i), m| {
+            (v + m.positions.len() as u64, i + m.indices.len() as u64)
+        })
+    }
+
+    /// A renderer with `meshes` uploaded and nothing else (their room reserved first when
+    /// `reserve`): how long the uploads took (to the queue's last copy done), what the growths
+    /// copied (all of it, and by growths past the limit), the arenas and their bytes.
+    #[allow(clippy::type_complexity)]
     fn upload_bench(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         meshes: &[demo::MeshData],
-    ) -> (Renderer, f64, u64, Vec<(u32, u32)>, u64) {
+        reserve: bool,
+    ) -> (Renderer, f64, u64, u64, Vec<(u32, u32)>, u64) {
         let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        if reserve {
+            let (vertices, indices) = totals(meshes);
+            r.reserve_meshes(vertices, indices);
+        }
         let before = batch::copied_bytes();
         let start = std::time::Instant::now();
         for m in meshes {
@@ -15748,8 +15822,16 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll");
         let secs = start.elapsed().as_secs_f64();
+        let after = batch::copied_bytes();
         let (arenas, bytes) = arena_state(&r);
-        (r, secs, batch::copied_bytes() - before, arenas, bytes)
+        (
+            r,
+            secs,
+            after.0 - before.0,
+            after.1 - before.1,
+            arenas,
+            bytes,
+        )
     }
 
     /// One item per mesh of `r` and a camera `extent` metres each way that sees them all; the
@@ -15780,7 +15862,9 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     /// Not a test but a bench (ignored): the uploads of GameCraft's town (`town_meshes`) and of
-    /// a small world (`small_meshes`), three times each, then one frame with an item per mesh.
+    /// a small world (`small_meshes`), as they come and with their room reserved first, five
+    /// rounds each with the two alternated (the box is shared: take the medians and the minima);
+    /// the packing of the same meshes on its own first; then one frame with an item per mesh.
     /// `cargo test -p visioncraft-render --lib -- --ignored bench_uploads --nocapture`.
     #[test]
     #[ignore = "a bench: it prints and asserts nothing"]
@@ -15791,29 +15875,47 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
             device.limits().max_buffer_size
         );
         let town = town_meshes();
-        let (v, i) = town.iter().fold((0u64, 0u64), |(v, i), m| {
-            (v + m.positions.len() as u64, i + m.indices.len() as u64)
-        });
+        let (v, i) = totals(&town);
         eprintln!("town: {} meshes, {v} vertices, {i} indices", town.len());
         let small = small_meshes();
+        let variants = [("plain", false), ("reserve", true)];
         for (name, meshes) in [("small", &small[..]), ("town", &town[..])] {
-            let mut times = Vec::new();
-            for round in 0..3 {
-                let (_, secs, copied, arenas, bytes) = upload_bench(&device, &queue, meshes);
-                eprintln!(
-                    "bench {name} plain round {round}: upload {secs:.3} s, {copied} bytes copied, arenas {arenas:?}, {bytes} bytes"
-                );
-                times.push(secs);
+            // The packing alone (the CPU side of `add_mesh`), nothing uploaded.
+            let start = std::time::Instant::now();
+            for m in meshes {
+                pack_mesh(&m.mesh()).expect("packs");
             }
-            times.sort_by(|a, b| a.total_cmp(b));
-            eprintln!("bench {name} plain: median {:.3} s ({times:.3?})", times[1]);
+            eprintln!(
+                "bench {name}: packing alone {:.3} s",
+                start.elapsed().as_secs_f64()
+            );
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                for (k, (variant, reserve)) in variants.iter().enumerate() {
+                    let (_, secs, copied, past, arenas, bytes) =
+                        upload_bench(&device, &queue, meshes, *reserve);
+                    eprintln!(
+                        "bench {name} {variant} round {round}: upload {secs:.3} s, {copied} bytes copied ({past} past the limit), arenas {arenas:?}, {bytes} bytes"
+                    );
+                    times[k].push(secs);
+                }
+            }
+            for (k, (variant, _)) in variants.iter().enumerate() {
+                let mut sorted = times[k].clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "bench {name} {variant}: median {:.3} s, min {:.3} s, all {sorted:.3?}",
+                    sorted[2], sorted[0]
+                );
+            }
         }
-        let (mut r, ..) = upload_bench(&device, &queue, &small);
-        eprintln!("bench small plain, a frame:");
-        frame_bench(&mut r, &device, &queue, 200.0);
-        let (mut r, ..) = upload_bench(&device, &queue, &town);
-        eprintln!("bench town plain, a frame:");
-        frame_bench(&mut r, &device, &queue, 4100.0);
+        for (name, meshes, extent) in [("small", &small[..], 200.0), ("town", &town[..], 4100.0)] {
+            for (variant, reserve) in variants {
+                let (mut r, ..) = upload_bench(&device, &queue, meshes, reserve);
+                eprintln!("bench {name} {variant}, a frame:");
+                frame_bench(&mut r, &device, &queue, extent);
+            }
+        }
     }
 
     /// One skinned mesh as a plain item (its bind pose) and as a skinned item, side by side:
