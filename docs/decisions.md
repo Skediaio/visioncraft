@@ -80,3 +80,40 @@ throwing a long shadow), or when a stand-in caster of a few unskinned blobs, as 
 (`set_item_shadow_caster`), could shadow at distance; and when a character that stands still
 for a while should clear the snow under it (the cover map could take a skinned item whose
 palette did not change since the last time it was drawn).
+
+## A skinned mesh is posed in the space of its node, and shows its finest level at every distance
+
+*Decided 30 November 2026 (v14b).*
+
+**What.** A glTF mesh with a skin (glTF 2.0, "Skins") keeps its vertices in bind space, as the
+file has them. The scene draws each skinned mesh of a model as one `Renderer::add_skinned_item`,
+an instance per placement, whose instance matrix is the placement through the mesh node's
+transform; while a clip plays it writes each instance's palette with `set_instance_palette`:
+`inverse(node) * global(joint) * inverse bind`, per joint (`visioncraft_core::keyframes::palette`).
+The node's transform cancels, as glTF ignores it for a skinned mesh: the joints alone place the
+vertices. The rest pose (no clip, or stopped) is the palette of the joints at their rest
+transforms, the identity where the file was bound where it rests. The joints are nodes of the
+rig: a clip moves them as any node, and `query.part_pose` names them. A skinned catalogue asset
+draws the skinned meshes of its finest resident level at every distance; its rigid parts keep
+their levels of detail.
+
+**Why.** One item per skinned mesh makes several placements of a model instances, and
+`set_instance_palette` is the renderer's per-frame path: nothing is sorted, no shadow cache is
+dropped, one buffer write per item per frame. Vertices in bind space keep the loader's contract
+(positions as in the file), and for a file bound under its node the rest palette is the identity:
+an item is at rest the moment it is made, with nothing written. A skinned item has one level of
+detail in the renderer (v14: no dissolve, no impostor, drawn as itself at every distance), so the
+skinned meshes of several levels of one asset would all be drawn at once: the finest resident one
+is drawn alone.
+
+**Rejected.** Posing on the CPU, vertex by vertex (a buffer upload per frame per mesh, and no
+use of the GPU skinning the renderer has). `set_skinned_instances` every frame (a scene change:
+the bounds again and every shadow cache dropped, once a frame). Folding the mesh node's
+transform into the vertices at load (the rest palette would not be the identity, and a node
+moved after binding would drag the mesh, which glTF says it must not).
+
+**Revisit when** the renderer grows a skinned item with levels (several skinned meshes at
+distances, chosen per cell as `add_lod_item` does), when a host wants walking characters that
+carry their palette along (`set_skinned_instances` per frame for a crowd), or when a file binds
+a mesh in a frame other than its node's and its rest bounds (taken under the node) are seen to
+be off.

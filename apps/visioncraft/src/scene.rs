@@ -920,8 +920,12 @@ struct Group {
     /// The plant's number of each instance, as `planting.replace_placement` counts them: what
     /// a playing clip (`model.play_clip`) is addressed by.
     numbers: Vec<usize>,
-    /// The moving parts of an animated catalogue model, one item each.
+    /// The moving parts of an animated catalogue model, one item each, and its skinned meshes.
     rig: Option<GroupRig>,
+    /// The resident level whose skinned meshes the rig's items were built from (`Model::id`):
+    /// another one (a finer level arrived, the one they were built from was evicted) means
+    /// others must be built.
+    skinned_of: Option<u64>,
     /// The first level's animation the moving parts were built under (`Kept::id`): `None`
     /// while it is not known, then every part is drawn at rest.
     authority: Option<u64>,
@@ -963,9 +967,103 @@ struct GroupRig {
     /// A part of a level no bone of the first level poses: its item, and its matrix in model
     /// space at rest in its own file. Drawn at rest where that level draws.
     still: Vec<(ItemId, Mat4)>,
+    /// The skinned meshes of the asset, one item each ([`SkinnedItem`]): posed by a joint
+    /// palette per instance, the first level's bones through their skins.
+    skinned: Vec<SkinnedItem>,
+    /// Scratch: the palette being written.
+    palette: Vec<Mat4>,
     /// Instances written, for tests that a held pose is not written frame after frame.
     #[cfg(test)]
     writes: usize,
+}
+
+/// A skinned mesh of an asset as the scene draws it: one item of one renderer mesh with its
+/// skin stream ([`crate::library::SkinnedMesh`]), every instance drawn through its node's
+/// transform, and posed by the palette of its skin: per joint the first level's bone it is
+/// (a joint of a level that the first level lacks is at its own rest), the joint's inverse bind
+/// matrix, and where the node has the mesh (`space`), which the palette is made against
+/// (`visioncraft_core::keyframes::palette`). While a clip plays the palette is written every
+/// frame the pose changes ([`Renderer::set_instance_palette`]); with none it is the rest pose.
+struct SkinnedItem {
+    item: ItemId,
+    /// The node's transform in model space at rest, and its inverse.
+    space: Mat4,
+    space_inverse: Matrix,
+    /// The metres the model is raised by (an imported object stands on its lowest point),
+    /// before the node's transform.
+    lift: Mat4,
+    /// Per joint of the skin: the first level's bone (`None`: its own rest), the inverse bind
+    /// matrix, and the joint's own rest matrix in model space (its level's file).
+    joints: Vec<(Option<usize>, Matrix, Matrix)>,
+    /// Instance `i` of the group is instance `order[i]` of the item.
+    order: Vec<u32>,
+    /// The palette at rest, the joints at their rest transforms.
+    rest: Vec<Mat4>,
+}
+
+impl SkinnedItem {
+    /// The item's instance matrices for `matrices`: the group's, then the lift, then the node's.
+    fn at(&self, matrices: &[Mat4]) -> Vec<Mat4> {
+        matrices
+            .iter()
+            .map(|g| *g * self.lift * self.space)
+            .collect()
+    }
+
+    /// The palette for a pose of the first level's rig (`None`: the rest pose) in `scratch`.
+    fn palette<'a>(&self, pose: Option<&[Matrix]>, scratch: &'a mut Vec<Mat4>) -> &'a [Mat4] {
+        scratch.clear();
+        let inverse = Mat4::from_cols_array(&self.space_inverse);
+        for (first, bind, rest) in &self.joints {
+            let global = match first {
+                Some(f) => pose.map_or(*rest, |p| p[*f]),
+                None => *rest,
+            };
+            scratch.push(inverse * Mat4::from_cols_array(&global) * Mat4::from_cols_array(bind));
+        }
+        scratch
+    }
+
+    /// Its instances anew under `matrices`, at rest: with their palettes, for the file was not
+    /// bound where it rests (a palette that is not the identity); through `set_instances` (the
+    /// palettes follow their matrices, the new ones are the identity) where it was.
+    fn follow(&mut self, r: &mut Renderer, matrices: &[Mat4]) {
+        let at = self.at(matrices);
+        self.order = Renderer::instance_order(&at);
+        if self.at_rest_identity() {
+            r.set_instances(self.item, &at);
+        } else {
+            let palettes: Vec<&[Mat4]> = vec![&self.rest; at.len()];
+            let _ = r.set_skinned_instances(self.item, &at, &palettes);
+        }
+    }
+
+    /// Whether the identity palette is the rest pose (a file bound where it rests).
+    fn at_rest_identity(&self) -> bool {
+        self.rest.iter().all(|m| *m == Mat4::IDENTITY)
+    }
+}
+
+/// The skinned items' palettes of instance `index` under `pose` (the rest pose with `None`):
+/// one write each. Returns how many it wrote.
+fn write_palettes(
+    r: &mut Renderer,
+    skinned: &mut [SkinnedItem],
+    scratch: &mut Vec<Mat4>,
+    index: usize,
+    pose: Option<&[Matrix]>,
+) -> usize {
+    let mut written = 0;
+    for s in skinned {
+        let palette: &[Mat4] = match pose {
+            Some(pose) => s.palette(Some(pose), scratch),
+            None => &s.rest,
+        };
+        // A miss (an item without its block in the palette pool) leaves it as it is.
+        let _ = r.set_instance_palette(s.item, s.order[index] as usize, palette);
+        written += 1;
+    }
+    written
 }
 
 /// The first level's animation as the scene poses an asset with it: its rig, each bone's
@@ -991,7 +1089,7 @@ impl GroupRig {
             kept.anim.rig.as_ref().map(|rig| Authority {
                 rig: rig.clone(),
                 rest: model_space(&rig.parents, &rig.rest),
-                nodes: &kept.nodes,
+                nodes: &kept.anim.nodes,
                 lift: kept.lift,
             })
         });
@@ -1067,7 +1165,65 @@ impl GroupRig {
                 still.push((r.add_lod_item(&entries, &at), at_model));
             }
         }
-        if items.is_empty() && still.is_empty() {
+        // The skinned meshes of the finest resident level that has any: a skinned item has one
+        // level of detail, so it draws as itself at every distance.
+        let mut skinned = Vec::new();
+        if let Some(model) = source
+            .levels
+            .iter()
+            .map(|(m, _)| *m)
+            .find(|m| !m.skinned.is_empty())
+        {
+            let of = &matched[&model.id].of_level;
+            let lift = Mat4::from_translation(Vec3::Y * model.lift);
+            let mut scratch = Vec::new();
+            for mesh in &model.skinned {
+                let bound = &model.skins[mesh.skin];
+                let joints: Vec<(Option<usize>, Matrix, Matrix)> = bound
+                    .joints
+                    .iter()
+                    .zip(&bound.inverse_bind)
+                    .map(|(&bone, bind)| {
+                        let rest = model.bones[bone].rest_space;
+                        (of.get(bone).copied().flatten(), *bind, rest)
+                    })
+                    .collect();
+                let space = Mat4::from_cols_array(&mesh.space);
+                let at: Vec<Mat4> = matrices.iter().map(|g| *g * lift * space).collect();
+                for &(mesh_id, mat) in &mesh.prims {
+                    let Ok(item) = r.add_skinned_item(mesh_id, mat, &at) else {
+                        // Only at the palette pool's limit (2 million joints): the mesh is not
+                        // drawn until a pool that grows takes it in.
+                        let why = format!(
+                            "the skinned mesh `{}` of node {} of `{asset}` is not drawn: the palette pool is full",
+                            mesh.name, mesh.node
+                        );
+                        #[cfg(target_arch = "wasm32")]
+                        log::warn!("{why}");
+                        #[cfg(not(target_arch = "wasm32"))]
+                        eprintln!("warning: {why}");
+                        continue;
+                    };
+                    let mut s = SkinnedItem {
+                        item,
+                        space,
+                        space_inverse: mesh.space_inverse,
+                        lift,
+                        joints: joints.clone(),
+                        order: Renderer::instance_order(&at),
+                        rest: Vec::new(),
+                    };
+                    s.rest = s.palette(None, &mut scratch).to_vec();
+                    // Made with the identity palette, which is the rest pose only where the
+                    // file was bound where it rests.
+                    if !s.at_rest_identity() {
+                        s.follow(r, matrices);
+                    }
+                    skinned.push(s);
+                }
+            }
+        }
+        if items.is_empty() && still.is_empty() && skinned.is_empty() {
             return None;
         }
         // Each item made at once with every instance at rest.
@@ -1095,15 +1251,18 @@ impl GroupRig {
             played: Vec::new(),
             sampler: Sampler::default(),
             still,
+            skinned,
+            palette: Vec::new(),
             #[cfg(test)]
             writes: 0,
         })
     }
 
-    /// Removes the group's items: the posed parts' and the ones at rest.
+    /// Removes the group's items: the posed parts', the ones at rest and the skinned meshes'.
     fn drop(self, r: &mut Renderer) {
         self.items.into_iter().for_each(|(i, _)| r.remove_item(i));
         self.still.into_iter().for_each(|(i, _)| r.remove_item(i));
+        self.skinned.into_iter().for_each(|s| r.remove_item(s.item));
     }
 
     /// Other (or moved) instances, as many: every one at rest under them, each item written
@@ -1117,6 +1276,11 @@ impl GroupRig {
         for (item, at_model) in &self.still {
             let at: Vec<Mat4> = matrices.iter().map(|g| *g * *at_model).collect();
             r.set_instances(*item, &at);
+        }
+        // The skinned items anew with their palettes: an instance is its matrix, and one that
+        // moved would keep the palette of whatever stood there.
+        for s in &mut self.skinned {
+            s.follow(r, matrices);
         }
         self.posed.fill(false);
         self.held.fill(None);
@@ -1169,22 +1333,23 @@ impl GroupRig {
                     matrices[index],
                     index,
                     &self.rest,
-                )
+                ) + write_palettes(r, &mut self.skinned, &mut self.palette, index, None)
             } else {
                 let moving = playback.moves(&spot, t);
                 if !moving && self.held[index].as_deref() == Some(&self.played[..]) {
                     continue;
                 }
                 let pose = self.sampler.pose(rig, &self.played, t);
-                let n = write_instance(
-                    r,
-                    &self.items,
-                    &self.order,
-                    self.lift,
-                    matrices[index],
-                    index,
-                    pose,
-                );
+                let n =
+                    write_instance(
+                        r,
+                        &self.items,
+                        &self.order,
+                        self.lift,
+                        matrices[index],
+                        index,
+                        pose,
+                    ) + write_palettes(r, &mut self.skinned, &mut self.palette, index, Some(pose));
                 self.posed[index] = true;
                 self.held[index] = (!moving).then(|| self.played.clone());
                 n
@@ -3029,7 +3194,12 @@ impl Scene {
                 .map(|i| i.0);
             // The first level's animation may have arrived while the parts stayed: it poses them.
             let authority = self.library.authority(asset).map(|a| a.id);
-            if src == grp.parts && imp == grp.impostor && authority == grp.authority {
+            let skinned_of = self.library.skinned_source(asset).map(|m| m.id);
+            if src == grp.parts
+                && imp == grp.impostor
+                && authority == grp.authority
+                && skinned_of == grp.skinned_of
+            {
                 continue;
             }
             grp.items.drain(..).for_each(|i| r.remove_item(i));
@@ -3048,6 +3218,7 @@ impl Scene {
             );
             grp.rig = GroupRig::new(r, &self.library, asset, &grp.matrices);
             grp.authority = authority;
+            grp.skinned_of = skinned_of;
             grp.parts = src;
             grp.impostor = imp;
         }
@@ -3110,6 +3281,7 @@ impl Scene {
                 .impostor_for(project, &asset, variant, when)
                 .map(|i| i.0);
             let authority = self.library.authority(&asset).map(|a| a.id);
+            let skinned_of = self.library.skinned_source(&asset).map(|m| m.id);
             let (items, rig) = match old_groups.remove(&(asset.clone(), variant)) {
                 Some(mut prev) if prev.parts == src && prev.impostor == imp && prev.age == age => {
                     prev.items
@@ -3120,6 +3292,7 @@ impl Scene {
                     // level's animation arrived since they were built.
                     let rig = 'rig: {
                         if prev.authority == authority
+                            && prev.skinned_of == skinned_of
                             && let Some(rig) = &mut prev.rig
                             && rig.posed.len() == matrices.len()
                         {
@@ -3132,6 +3305,7 @@ impl Scene {
                         GroupRig::new(r, &self.library, &asset, &matrices)
                     };
                     prev.authority = authority;
+                    prev.skinned_of = skinned_of;
                     (prev.items, rig)
                 }
                 prev => {
@@ -3165,6 +3339,7 @@ impl Scene {
                     numbers,
                     rig,
                     authority,
+                    skinned_of,
                     age,
                     want,
                 },
@@ -3368,7 +3543,18 @@ impl Scene {
             .values()
             .flat_map(|g| g.groups.values())
             .filter_map(|grp| grp.rig.as_ref())
-            .map(|rig| rig.items.len() + rig.still.len())
+            .map(|rig| rig.items.len() + rig.still.len() + rig.skinned.len())
+            .sum()
+    }
+
+    /// How many of the moving parts' items are skinned meshes, posed by a joint palette.
+    #[cfg(test)]
+    pub fn skinned_items(&self) -> usize {
+        self.gens
+            .values()
+            .flat_map(|g| g.groups.values())
+            .filter_map(|grp| grp.rig.as_ref())
+            .map(|rig| rig.skinned.len())
             .sum()
     }
 
