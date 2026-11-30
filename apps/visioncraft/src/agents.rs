@@ -528,7 +528,7 @@ impl Host for Bound<'_, '_> {
         };
         let files = |file: &str| {
             if let Some(kept) = library.kept(file) {
-                return Ok(Held::Loaded(kept.anim.clone(), kept.nodes.clone()));
+                return Ok(Held::Loaded(kept.anim.clone()));
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(bytes) = store.library_file(file) {

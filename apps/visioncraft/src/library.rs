@@ -18,7 +18,7 @@ use visioncraft_core::catalog::Origin;
 use visioncraft_core::keyframes::{Matrix, model_space};
 use visioncraft_core::{Animation, Catalog};
 use visioncraft_render::{
-    AlphaMode, ColorSpace, ImpostorBake, ImpostorId, Material, MaterialId, Mesh, MeshId,
+    AlphaMode, ColorSpace, ImpostorBake, ImpostorId, Material, MaterialId, Mesh, MeshId, MeshSkin,
     Projection, Renderer, Surface, TextureDesc, TextureId,
 };
 
@@ -136,6 +136,12 @@ pub(crate) struct Model {
     /// The moving parts with their triangles, in the rig's order: a part without triangles (a
     /// skeleton joint) has none and gets no item. Empty for a model that stands still.
     pub(crate) bones: Vec<Bone>,
+    /// The skinned meshes, in bind space with their skin stream, each under its node's
+    /// transform ([`SkinnedMesh::space`]). Empty for a model without a skin.
+    pub(crate) skinned: Vec<SkinnedMesh>,
+    /// The skins by their index in the file, as [`SkinnedMesh::skin`] names them: the joints of
+    /// each (bones of this model) and their inverse bind matrices.
+    pub(crate) skins: Vec<BoundSkin>,
     /// Metres the whole model is raised by to stand on the ground (an imported object), in
     /// model space before its pose.
     pub(crate) lift: f32,
@@ -165,6 +171,31 @@ pub(crate) struct Bone {
     pub(crate) rest_space: Matrix,
 }
 
+/// A skinned mesh of a loaded model: its renderer meshes in bind space, each carrying its
+/// skin stream (`Mesh::skin`), the skin it is bound to, and where its node has it. The scene
+/// poses it on the GPU by a joint palette per instance ([`crate::scene`]).
+pub(crate) struct SkinnedMesh {
+    /// The node the skinned mesh hangs under, and its name (empty without one).
+    pub(crate) node: usize,
+    pub(crate) name: String,
+    /// Its skin, an index into [`Model::skins`].
+    pub(crate) skin: usize,
+    /// The node's transform in model space at rest: what the mesh is drawn through. The
+    /// palettes are in this space too ([`Self::space_inverse`]), so the node's own transform
+    /// moves nothing of a skinned mesh (glTF), and the joints alone place the vertices.
+    pub(crate) space: Matrix,
+    pub(crate) space_inverse: Matrix,
+    pub(crate) prims: Vec<(MeshId, MaterialId)>,
+}
+
+/// A skin as a loaded model holds it ([`Model::skins`]): its joints and how they bind.
+pub(crate) struct BoundSkin {
+    /// The joints as bones of the model ([`Model::bones`]), in the palette's order.
+    pub(crate) joints: Vec<usize>,
+    /// Per joint, its inverse bind matrix (column-major).
+    pub(crate) inverse_bind: Vec<Matrix>,
+}
+
 /// The animation of a model file, kept from its first load for as long as the session lasts
 /// ([`Library::animations`]): what poses a catalogue asset and what `query.clips` reads,
 /// whether or not the model is still resident.
@@ -175,9 +206,6 @@ pub(crate) struct Kept {
     /// The file's animation: its clips, what was left out of them, and the bones they move
     /// (`None` in `rig` for a model that stands still).
     pub(crate) anim: Animation,
-    /// The glTF node of each bone ([`Bone::node`], and its name): how a level of detail's file
-    /// knows the same part, by name first ([`crate::gltf_load::match_level`]).
-    pub(crate) nodes: Vec<(usize, String)>,
     /// Metres the model is raised by, as [`Model::lift`] when it is resident.
     pub(crate) lift: f32,
 }
@@ -210,8 +238,20 @@ fn glb_slots(glb: &Glb) -> Vec<(usize, bool)> {
     let used: HashSet<usize> = glb
         .prims
         .iter()
-        .chain(glb.parts.iter().flat_map(|part| &part.prims))
         .map(|p| p.material)
+        .chain(
+            glb.parts
+                .iter()
+                .flat_map(|part| &part.prims)
+                .map(|p| p.material),
+        )
+        .chain(
+            glb.skins
+                .iter()
+                .flat_map(|s| &s.meshes)
+                .flat_map(|m| &m.prims)
+                .map(|p| p.material),
+        )
         .collect();
     let mut slots = Vec::new();
     for m in glb
@@ -485,6 +525,17 @@ impl Library {
             authority: self.authority(asset),
             levels: self.levels(asset)?,
         })
+    }
+
+    /// The resident level whose skinned meshes the scene draws ([`Model::skinned`]): the
+    /// finest one that has any. A skinned item has one level of detail (the renderer draws it
+    /// as itself at every distance), so a skinned catalogue asset shows that level's skin
+    /// whatever the distance. `None` while nothing of it is resident.
+    pub(crate) fn skinned_source(&self, asset: &str) -> Option<&Model> {
+        self.levels(asset)?
+            .iter()
+            .map(|(m, _)| *m)
+            .find(|m| !m.skinned.is_empty())
     }
 
     /// The first level of detail's animation of a catalogue asset, from its file's first load.
@@ -970,6 +1021,8 @@ impl Library {
             meshes: Vec::new(),
             materials: Vec::new(),
             bones: Vec::new(),
+            skinned: Vec::new(),
+            skins: Vec::new(),
             lift,
         };
         let mut made: HashMap<usize, MaterialId> = HashMap::new();
@@ -1036,6 +1089,49 @@ impl Library {
                 });
             }
         }
+        // The skinned meshes, in bind space with their skin stream: the joints of their skin.
+        for (index, skin) in glb.skins.iter().enumerate() {
+            model.skins.push(BoundSkin {
+                joints: skin.joints.clone(),
+                inverse_bind: skin.inverse_bind.clone(),
+            });
+            for mesh in &skin.meshes {
+                let mut prims = Vec::new();
+                for p in &mesh.prims {
+                    let mat = self.material_of(r, &mut model, &mut made, glb, &tex, p.material);
+                    let bound = MeshSkin {
+                        palette: skin.joints.len() as u16,
+                        joints: &p.joints,
+                        weights: &p.weights,
+                    };
+                    match r.add_mesh(&Mesh {
+                        positions: &p.positions,
+                        normals: &p.normals,
+                        indices: &p.indices,
+                        face_ids: None,
+                        uvs: Some(&p.uvs),
+                        wind: None,
+                        skin: Some(bound),
+                    }) {
+                        Ok(mesh) => {
+                            model.meshes.push(mesh);
+                            prims.push((mesh, mat));
+                        }
+                        Err(e) => self
+                            .messages
+                            .push(format!("A skinned mesh of {path} is not drawn: {e}")),
+                    }
+                }
+                model.skinned.push(SkinnedMesh {
+                    node: mesh.node,
+                    name: mesh.name.clone(),
+                    skin: index,
+                    space: mesh.space,
+                    space_inverse: mesh.space_inverse,
+                    prims,
+                });
+            }
+        }
         if model.meshes.is_empty() {
             free(r, model);
             self.store
@@ -1046,7 +1142,7 @@ impl Library {
             self.lamps_applied = None;
         }
         self.store.track(Key::Glb(path.clone()), bytes);
-        self.keep_animation(&path, glb.animation(), glb.nodes(), lift);
+        self.keep_animation(&path, glb.animation(), lift);
         self.models.insert(path, model);
         self.rev += 1;
     }
@@ -1054,13 +1150,7 @@ impl Library {
     /// Keeps a model file's animation once it is loaded, for as long as the session lasts
     /// ([`Self::animations`]): the same file again keeps its id, so what was built under it
     /// stays, unless the file changed.
-    fn keep_animation(
-        &mut self,
-        path: &str,
-        anim: Animation,
-        nodes: Vec<(usize, String)>,
-        lift: f32,
-    ) {
+    fn keep_animation(&mut self, path: &str, anim: Animation, lift: f32) {
         match self.animations.entry(path.to_string()) {
             Entry::Occupied(mut e) => {
                 let kept = e.get_mut();
@@ -1069,7 +1159,6 @@ impl Library {
                     kept.id = self.next_anim_id;
                 }
                 kept.anim = anim;
-                kept.nodes = nodes;
                 kept.lift = lift;
             }
             Entry::Vacant(e) => {
@@ -1077,7 +1166,6 @@ impl Library {
                 e.insert(Kept {
                     id: self.next_anim_id,
                     anim,
-                    nodes,
                     lift,
                 });
             }

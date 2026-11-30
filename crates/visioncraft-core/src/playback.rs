@@ -18,6 +18,23 @@ pub struct Animation {
     /// raised by its negative to stand on the ground ([`Animation::lift`]), a catalogue asset
     /// is not. `None` without a finite one.
     pub rest_low_y: Option<f32>,
+    /// The glTF node of each bone of the rig, and its name (empty without one), in the rig's
+    /// order: what a joint is called in `query.part_pose`, and how a level of detail's parts
+    /// are matched to the first level's.
+    pub nodes: Vec<(usize, String)>,
+    /// The model's skin, for a model with one (glTF 2.0, "Skins": its meshes posed on the GPU
+    /// by their joints' palette): `None` for a model without.
+    pub skin: Option<SkinInfo>,
+}
+
+/// What is told of a model's skin ([`Animation::skin`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinInfo {
+    /// The joints of its palette.
+    pub joints: usize,
+    /// The most influences (a weight above 0) a vertex of it has in the file: more than four
+    /// are cut to the four largest, which `warnings` says.
+    pub influences_max: usize,
 }
 
 impl Animation {
