@@ -8,7 +8,8 @@
 //!
 //! `cargo run --release -p visioncraft-render --example shadowanim --`
 //! `--size 640x360` `--frames 120` `--presets medium,high` `--boxes 300` `--per-frame`
-//! (every measured frame's shadow draws and calls).
+//! (every measured frame's shadow draws and calls). `--walk`: the camera walks 4 m ahead and
+//! turns 30 degrees over a run (what a moving eye costs the far map).
 //! Three runs per preset and snow setting: the door near the camera (4 m), far (153 m: outside
 //! the cached far cascade and the snow cover map), and a still scene (the door closed).
 
@@ -37,6 +38,7 @@ fn main() {
     let boxes: usize = value("--boxes").and_then(|v| v.parse().ok()).unwrap_or(300);
     let presets = value("--presets").unwrap_or_else(|| "medium,high".into());
     let per_frame = args.iter().any(|a| a == "--per-frame");
+    let walk = args.iter().any(|a| a == "--walk");
     let (w, h) = value("--size")
         .and_then(|v| {
             let (w, h) = v.split_once('x')?;
@@ -53,17 +55,19 @@ fn main() {
         r.set_quality(quality);
         let items = village(&mut r, boxes);
         let door = swinging_door(&mut r);
-        let scene = Scene {
-            door,
-            items: items + 1,
-            frames,
-            preset: name,
-        };
         r.set_sun(&Sun::from_angles(200.0, 35.0));
         let eye = Vec3::new(0.0, 1.7, 0.0);
         let view = Mat4::look_at_rh(eye, eye + Vec3::new(0.2, -0.07, 1.0), Vec3::Y);
         let proj = Mat4::perspective_rh(50f32.to_radians(), w as f32 / h as f32, 0.1, 2000.0);
         r.set_camera(view, proj, eye);
+        let scene = Scene {
+            door,
+            items: items + 1,
+            frames,
+            preset: name,
+            walk,
+            proj,
+        };
         for snow in [0.0, 0.5] {
             r.set_snow(snow);
             let (near, far, still) = (
@@ -154,6 +158,10 @@ struct Scene {
     items: usize,
     frames: u32,
     preset: &'static str,
+    /// The camera walks ahead (`--walk`): 4 m and 30 degrees over a run.
+    walk: bool,
+    /// The projection, for each frame's walking camera.
+    proj: Mat4,
 }
 
 /// A door 1 x 2.1 m, 8 cm thick, its hinge on the instance's origin: rotating the instance
@@ -193,7 +201,13 @@ fn run(
 ) {
     let closed = Mat4::from_translation(run.hinge);
     r.set_instance(scene.door, 0, closed);
-    let frame = |r: &mut Renderer, angle: f32| -> Frame {
+    let frame = |r: &mut Renderer, angle: f32, t: f32| -> Frame {
+        if scene.walk {
+            let eye = Vec3::new(0.0, 1.7, 4.0 * t);
+            let yaw = 0.52 * t;
+            let view = Mat4::look_at_rh(eye, eye + Vec3::new(yaw.sin(), -0.07, yaw.cos()), Vec3::Y);
+            r.set_camera(view, scene.proj, eye);
+        }
         if angle != 0.0 {
             r.set_instance(scene.door, 0, closed * Mat4::from_rotation_y(angle));
         }
@@ -230,7 +244,7 @@ fn run(
         }
     };
     for _ in 0..WARMUP {
-        frame(r, 0.0);
+        frame(r, 0.0, 0.0);
     }
     let mut histogram: BTreeMap<u32, u32> = BTreeMap::new();
     let (mut calls, mut draws, mut gpu, mut render, mut finish) = (0.0, 0.0, 0.0, 0.0, 0.0);
@@ -241,11 +255,13 @@ fn run(
         } else {
             0.0
         };
-        let f = frame(r, angle);
+        let f = frame(r, angle, t);
         if per_frame {
             println!(
-                "    frame {i}: shadow draws {}, calls {}",
-                f.shadow_draws, f.shadow_calls
+                "    frame {i} (eye z {:.2}): shadow draws {}, calls {}",
+                if scene.walk { 4.0 * t } else { 0.0 },
+                f.shadow_draws,
+                f.shadow_calls
             );
         }
         *histogram.entry(f.shadow_draws).or_default() += 1;
