@@ -1753,7 +1753,7 @@ struct Targets {
 }
 
 /// Which geometry pass `plan_items` plans.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pass {
     /// `far`: the cached, camera-independent last cascade; `coarse`: a
     /// middle cascade (draws the coarsest level of detail).
@@ -14656,5 +14656,405 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         // A skinned mesh in a plain item draws as it is (the bind pose), without error.
         r.add_item(mesh, material, &[Mat4::IDENTITY]);
         assert_eq!(r.item_count(), 2);
+    }
+
+    /// The arena a mesh lies in.
+    fn arena_of(r: &Renderer, id: MeshId) -> u32 {
+        r.meshes[id.0 as usize].as_ref().expect("mesh").place.arena
+    }
+
+    /// An arena that holds a skinned mesh, grown by a later mesh that does not fit, keeps its
+    /// skin stream: the skinned item draws the same picture after the growth, and still poses.
+    /// (Before: `MeshArena::grow` made the larger arena without a skin buffer and panicked on
+    /// the copy.)
+    #[test]
+    fn an_arena_that_grows_keeps_its_skin_stream() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        look_at_arm(&mut r);
+        let material = r.add_material(&Material::default());
+        // 60,000 vertices and 90,000 indices (2,500 boxes): the first arena is made with 65,536
+        // of the former (`batch::ARENA_FLOOR`) and 90,000 of the latter.
+        let mut big = demo::MeshData::default();
+        for i in 0..2500 {
+            big.add_box(
+                Vec3::new(0.0, -100.0, i as f32),
+                Vec3::new(0.5, -99.5, i as f32 + 0.5),
+            );
+        }
+        let big = r.add_mesh(&big.mesh()).expect("mesh");
+        let arm = arm(true, 20);
+        let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        assert_eq!(arena_of(&r, mesh), arena_of(&r, big), "one arena so far");
+        let stream = r.arenas[0].skin.as_ref().expect("a skin stream").size();
+        assert_eq!(stream, 65536 * batch::SKIN_BYTES);
+        let at = Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0));
+        let item = r
+            .add_skinned_item(mesh, material, &[at])
+            .expect("skinned item");
+        let before = settled(&mut r, &device, &queue, "grow-before");
+        // 6,000 vertices more than the arena holds: it grows, and takes its skin stream along.
+        let mut more = demo::MeshData::default();
+        for i in 0..250 {
+            more.add_box(
+                Vec3::new(0.0, -200.0, i as f32),
+                Vec3::new(0.5, -199.5, i as f32 + 0.5),
+            );
+        }
+        let more = r.add_mesh(&more.mesh()).expect("mesh");
+        assert_eq!(arena_of(&r, more), arena_of(&r, mesh), "still one arena");
+        let grown = r.arenas[0]
+            .skin
+            .as_ref()
+            .expect("the grown arena's skin stream")
+            .size();
+        assert!(
+            grown > stream,
+            "the skin stream grew with the arena: {grown} then {stream}"
+        );
+        let after = settled(&mut r, &device, &queue, "grow-after");
+        assert_same_picture(&before, &after, "the copied skin stream draws the same");
+        r.set_instance_palette(item, 0, &swing(90.0))
+            .expect("palette");
+        frame(&device, &queue, &mut r);
+        let posed = snap(&mut r, &device, &queue, "grow-posed");
+        assert_other_picture(&after, &posed, "and the arm still poses");
+    }
+
+    /// One skinned mesh as a plain item (its bind pose) and as a skinned item, side by side:
+    /// every pass draws both, and in each the plain draw comes first (`Batches::emit` orders by
+    /// pipeline, the skinned twins last), so the skinned draw finds the mesh's arena bound
+    /// already and must bind the skin stream in vertex slot 3 on its own. Before: the stream
+    /// was bound only with the mesh, and wgpu refused the skinned draw (the slot was unset).
+    #[test]
+    fn a_skinned_draw_after_a_plain_one_of_its_mesh_binds_the_skin_stream() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        look_at_arm(&mut r);
+        // Snow on (the snow cover map) and a pond under the arm (a planar reflection).
+        r.set_snow(0.5);
+        let water = r.add_material(&Material {
+            base_color: [0.02, 0.04, 0.03, 0.45],
+            roughness: 0.05,
+            surface: Surface::Water,
+            ..Default::default()
+        });
+        let mut pond = demo::MeshData::default();
+        pond.add_quad(
+            [
+                Vec3::new(-3.0, 0.02, -1.0),
+                Vec3::new(-3.0, 0.02, 5.0),
+                Vec3::new(5.0, 0.02, 5.0),
+                Vec3::new(5.0, 0.02, -1.0),
+            ],
+            [[0.0; 2]; 4],
+        );
+        let pond = r.add_mesh(&pond.mesh()).expect("pond");
+        r.add_item(pond, water, &[Mat4::IDENTITY]);
+        let material = r.add_material(&Material::default());
+        let arm = arm(true, 20);
+        let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 2.0));
+        r.add_item(mesh, material, &[at(1.0)]);
+        let skinned = r
+            .add_skinned_item(mesh, material, &[at(0.0)])
+            .expect("skinned item");
+        assert_eq!(r.item_count(), 3);
+        for quality in [Quality::MEDIUM, Quality::HIGH] {
+            r.set_quality(quality);
+            r.set_instance_palette(skinned, 0, &[Mat4::IDENTITY; 2])
+                .expect("palette");
+            for _ in 0..3 {
+                frame(&device, &queue, &mut r);
+            }
+            // Every pass that takes skinned items plans the plain draw and, right after it,
+            // the skinned one of the same mesh: the cascades drawn every frame (the cached far
+            // one takes no skinned item), the snow cover map, the depth pre-pass, the forward
+            // pass and the pond's reflection.
+            let cascades = r.cascades();
+            let view_proj = r.proj * r.view;
+            let mut passes: Vec<(Pass, Mat4, bool)> = (0..cascades.count - 1)
+                .map(|c| {
+                    (
+                        Pass::Shadow {
+                            far: false,
+                            coarse: c > 0,
+                            cascade: c,
+                        },
+                        cascades.view_proj[c],
+                        false,
+                    )
+                })
+                .collect();
+            passes.extend([
+                (
+                    Pass::Shadow {
+                        far: false,
+                        coarse: false,
+                        cascade: usize::MAX,
+                    },
+                    r.snow_cover.expect("a cover map"),
+                    false,
+                ),
+                (Pass::Depth, view_proj, true),
+                (Pass::Forward, view_proj, true),
+                (
+                    Pass::Reflection { coarsest: false },
+                    view_proj * mirror_matrix(0.02),
+                    true,
+                ),
+            ]);
+            for (kind, cull, near_far) in passes {
+                let mut gather = batch::GatherList::default();
+                let mut visibility = std::mem::take(&mut r.visibility);
+                let draws = r.plan_items(cull, near_far, kind, None, &mut gather, &mut visibility);
+                r.visibility = visibility;
+                let at = draws
+                    .iter()
+                    .position(|d| d.pipe.is_skinned())
+                    .unwrap_or_else(|| panic!("{kind:?}: no skinned draw"));
+                assert!(at > 0, "{kind:?}: the skinned draw is not first");
+                assert!(
+                    !draws[at - 1].pipe.is_skinned() && draws[at - 1].mesh == draws[at].mesh,
+                    "{kind:?}: a plain draw of the same mesh comes first ({:?})",
+                    draws.iter().map(|d| d.pipe).collect::<Vec<_>>()
+                );
+            }
+            let rest = snap(
+                &mut r,
+                &device,
+                &queue,
+                &format!("slot3-rest-{}", cascades.count),
+            );
+            // And the frames draw: the skinned arm poses, the plain one stays.
+            r.set_instance_palette(skinned, 0, &swing(90.0))
+                .expect("palette");
+            frame(&device, &queue, &mut r);
+            let posed = snap(
+                &mut r,
+                &device,
+                &queue,
+                &format!("slot3-posed-{}", cascades.count),
+            );
+            assert_other_picture(&rest, &posed, "the skinned arm poses");
+        }
+    }
+
+    /// Another number of instances keeps the palettes of the instances that stay (the same
+    /// matrix again, wherever the sort puts it); only the new ones are at identity. (Before:
+    /// every instance got a new, identity palette.)
+    #[test]
+    fn another_count_of_instances_keeps_the_poses_of_the_ones_that_stay() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 2.0));
+        let (three, two) = ([at(0.0), at(1.0), at(2.0)], [at(0.0), at(1.0)]);
+        let (first, second) = (swing(90.0), swing(60.0));
+        let scene = || {
+            let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+            look_at_arm(&mut r);
+            let material = r.add_material(&Material::default());
+            let mesh = r.add_mesh(&arm(true, 20).mesh()).expect("mesh");
+            (r, mesh, material)
+        };
+        // What the scene looks like with the first two posed: given one by one.
+        let (mut r, mesh, material) = scene();
+        let item = r
+            .add_skinned_item(mesh, material, &three)
+            .expect("skinned item");
+        r.set_instance_palette(item, 0, &first).expect("palette");
+        r.set_instance_palette(item, 1, &second).expect("palette");
+        let expected = settled(&mut r, &device, &queue, "count-expected");
+        // Two posed, then a third instance: the first two keep their poses.
+        let (mut r, mesh, material) = scene();
+        let item = r
+            .add_skinned_item(mesh, material, &two)
+            .expect("skinned item");
+        r.set_instance_palette(item, 0, &first).expect("palette");
+        r.set_instance_palette(item, 1, &second).expect("palette");
+        r.set_instances(item, &three);
+        let p = item_of(&r, item).palette.as_ref().expect("skinned");
+        assert_eq!(p.of(0), &first[..], "the first kept its pose");
+        assert_eq!(p.of(1), &second[..], "the second kept its pose");
+        assert_eq!(p.of(2), [Mat4::IDENTITY; 2], "the new one is at rest");
+        let after = settled(&mut r, &device, &queue, "count-after");
+        assert_same_picture(&expected, &after, "the kept poses reach the GPU");
+    }
+
+    /// With snow on, a posed skinned item leaves the snow cover map as it is
+    /// (`docs/decisions.md`): it is drawn into no cover map, and its move does not have the map
+    /// drawn again. The same arm as a plain item, moved over the square, still has it drawn.
+    #[test]
+    fn a_posed_skinned_item_leaves_the_snow_cover_map_alone() {
+        let (device, queue, mut r, item, _arm) = arm_scene(true);
+        let (mesh, material) = {
+            let part = &item_of(&r, item).parts[0];
+            (part.mesh, part.material)
+        };
+        r.set_snow(0.5);
+        for _ in 0..3 {
+            frame(&device, &queue, &mut r);
+        }
+        assert_eq!(r.snow_drawn, r.snow_cover, "the cover map is drawn");
+        // The cover map's pass plans no skinned draw.
+        let mut gather = batch::GatherList::default();
+        let mut visibility = std::mem::take(&mut r.visibility);
+        let draws = r.plan_items(
+            r.snow_cover.expect("a cover map"),
+            false,
+            Pass::Shadow {
+                far: false,
+                coarse: false,
+                cascade: usize::MAX,
+            },
+            None,
+            &mut gather,
+            &mut visibility,
+        );
+        r.visibility = visibility;
+        assert!(
+            draws.iter().all(|d| !d.pipe.is_skinned()),
+            "skinned items stay out of the snow cover map"
+        );
+        // A pose: the near cascade is made stale, the cover map is not drawn again.
+        r.set_instance_palette(item, 0, &swing(90.0))
+            .expect("palette");
+        let stale = stale_after(&mut r);
+        assert!(stale[0], "the near cascade is made stale: {stale:?}");
+        assert_eq!(r.snow_drawn, r.snow_cover, "the cover map stays");
+        frame(&device, &queue, &mut r);
+        assert_eq!(
+            r.snow_drawn, r.snow_cover,
+            "and the frame draws it again not"
+        );
+        // The same arm as a plain item, moved over the square: the cover map is drawn again.
+        let plain = r.add_item(
+            mesh,
+            material,
+            &[Mat4::from_translation(Vec3::new(1.0, 1.0, 2.0))],
+        );
+        for _ in 0..3 {
+            frame(&device, &queue, &mut r);
+        }
+        assert_eq!(r.snow_drawn, r.snow_cover);
+        r.set_instance(plain, 0, Mat4::from_translation(Vec3::new(1.2, 1.0, 2.0)));
+        stale_after(&mut r);
+        assert!(
+            r.snow_drawn.is_none(),
+            "a plain mover over the square has the cover map drawn again"
+        );
+    }
+
+    /// A palette with a matrix that is not finite is an error: nothing is written and nothing
+    /// moves. (Before: only the last row was looked at, and a NaN elsewhere went to the GPU.)
+    #[test]
+    fn a_palette_with_a_non_finite_matrix_is_an_error() {
+        let (_device, _queue, mut r, item, _arm) = arm_scene(true);
+        let mut bad = swing(90.0);
+        bad[1].x_axis.x = f32::NAN;
+        let error = r.set_instance_palette(item, 0, &bad).unwrap_err();
+        assert!(error.contains("finite"), "{error}");
+        bad[1].x_axis.x = 0.0;
+        bad[1].z_axis.y = f32::INFINITY;
+        let error = r.set_instance_palette(item, 0, &bad).unwrap_err();
+        assert!(error.contains("finite"), "{error}");
+        assert_eq!(
+            item_of(&r, item).palette.as_ref().expect("skinned").of(0),
+            [Mat4::IDENTITY; 2],
+            "nothing was written"
+        );
+        assert!(stale_after(&mut r).iter().all(|s| !s), "and nothing moved");
+        // A finite one still goes through.
+        r.set_instance_palette(item, 0, &swing(90.0))
+            .expect("palette");
+    }
+
+    /// An item that gets its palette block back when the pool grows (it had none: the pool was
+    /// full and at its limit, so it drew nothing) is a mover: the maps its shadow falls in are
+    /// made stale, as for anything that starts casting. (Before: nothing was marked.)
+    #[test]
+    fn an_item_that_gets_its_block_in_a_pool_growth_is_a_mover() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        look_at_arm(&mut r);
+        // A pool of six matrices that may grow to twelve.
+        r.palettes = batch::PalettePool::new(&device, 6);
+        r.rebind_globals();
+        r.palette_limit = 12;
+        let material = r.add_material(&Material::default());
+        let arm = arm(true, 8);
+        let mesh = r.add_mesh(&arm.mesh()).expect("mesh");
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 2.0));
+        let c = r
+            .add_skinned_item(mesh, material, &[at(4.0)])
+            .expect("skinned item");
+        let a = r
+            .add_skinned_item(mesh, material, &[at(0.0), at(1.0)])
+            .expect("skinned item");
+        assert_eq!(r.palettes.ranges.used(), 6, "the pool is full");
+        frame(&device, &queue, &mut r);
+        assert!(
+            r.cascade_rendered[..2].iter().all(Option::is_some),
+            "both cascades drawn"
+        );
+        // Five instances are ten matrices: more than the pool holds, and more than it may grow
+        // to, so the item keeps its palettes on the CPU and draws nothing.
+        r.set_instances(c, &[at(4.0), at(5.0), at(6.0), at(7.0), at(8.0)]);
+        assert_eq!(
+            item_of(&r, c)
+                .palette
+                .as_ref()
+                .expect("skinned")
+                .block
+                .count,
+            0
+        );
+        assert!(r.take_palette_error().is_some(), "and says why");
+        r.set_instance_palette(c, 1, &swing(90.0)).expect("palette");
+        assert!(r.moved.is_empty(), "nothing moved yet");
+        // `a` leaves; then four instances ask for eight matrices: the pool grows, and `c`
+        // gets a block in it.
+        r.remove_item(a);
+        let error = r
+            .add_skinned_item(mesh, material, &[at(0.0), at(1.0), at(2.0), at(3.0)])
+            .unwrap_err();
+        assert!(error.contains("full"), "{error}");
+        assert_eq!(r.item_count(), 1, "no item left behind");
+        let p = item_of(&r, c).palette.as_ref().expect("skinned");
+        assert_eq!(p.block.count, 10, "a block in the grown pool");
+        assert_eq!(p.of(1), &swing(90.0)[..], "its pose came along");
+        assert!(
+            r.moved.contains(&c.0),
+            "listed as moved: it casts from now on"
+        );
+        assert!(r.bounds_dirty, "and its bounds are made again");
+        let stale = stale_after(&mut r);
+        assert!(
+            stale[0],
+            "the near cascade, whose map lies over it: {stale:?}"
+        );
+        assert!(!stale[1], "not the cached far one: {stale:?}");
+    }
+
+    /// `set_instances` panics on a matrix that is not affine, as before, and leaves the item in
+    /// place: the check runs before the item is taken out. (Before: the item was gone after
+    /// the panic.)
+    #[test]
+    fn a_bad_matrix_leaves_the_item_in_place() {
+        let (device, queue, mut r, item, _arm) = arm_scene(true);
+        let mut bad = Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0));
+        bad.w_axis.w = 2.0;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.set_instances(item, &[bad]);
+        }));
+        assert!(caught.is_err(), "it panics, as before");
+        assert!(
+            r.items[item.0 as usize].is_some(),
+            "the item is still there"
+        );
+        assert_eq!(r.item_count(), 1);
+        // And the renderer still draws it.
+        r.set_instance_palette(item, 0, &swing(90.0))
+            .expect("palette");
+        frame(&device, &queue, &mut r);
     }
 }
