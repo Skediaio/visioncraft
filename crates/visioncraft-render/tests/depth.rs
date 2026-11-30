@@ -186,8 +186,10 @@ fn add_box(r: &mut Renderer, wall: Vec3, inside: Vec3, centre_y: f32, gap: f32) 
 /// The pixels of `p` that differ from the same picture without the box (`without`), in any
 /// colour channel by more than 8: where the box shows.
 fn box_pixels(p: &[u8], without: &[u8]) -> usize {
-    p.chunks_exact(4)
-        .zip(without.chunks_exact(4))
+    p.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(without.as_chunks::<4>().0.iter())
         .filter(|(a, b)| (0..3).any(|k| a[k].abs_diff(b[k]) > 8))
         .count()
 }
@@ -377,6 +379,49 @@ fn what_is_2_cm_from_the_eye_is_drawn_with_a_1_cm_near_plane() {
         println!("box {near_face:.3}-{far_face:.3} m: centre pixel {red} {green} {blue}");
         assert_eq!(magenta, drawn, "centre pixel {red} {green} {blue}");
     }
+}
+
+/// The direction through a pixel comes from the projection, not from a point reconstructed
+/// near the eye: with the eye kilometres from the origin a 1 cm near plane must not move the
+/// sky (the reconstructed point sat 2 x near from the eye, where an f32 world position had
+/// lost the direction). The sun's glare is on: its small, bright lobe follows the pixel ray
+/// (shafts.wgsl), where the sky's own gradient alone moved 56 to 546 pixels between runs.
+/// No ambient occlusion and no contact shadows: they rebuild normals from differences of the
+/// linear depth, and on the far ground 6 km out those differences are rounding noise, which
+/// changed between the two near planes in 3617 pixels with the ray already from the
+/// projection (a sensitivity of its own, not the sky's).
+#[test]
+fn the_sky_far_from_the_origin_does_not_depend_on_the_near_plane() {
+    let (w, h) = (480, 270);
+    let aspect = w as f32 / h as f32;
+    let sun = Sun::from_angles(160.0, 5.0);
+    // 3 km out only 31 pixels (0.024 %) moved between the two near planes before the fix, so
+    // the eye sits at 6 km, where they did.
+    let eye = Vec3::new(6000.0, 1.7, 6000.0);
+    let view = Mat4::look_at_rh(eye, eye + sun.direction, Vec3::Y);
+    let quality = Quality {
+        ao_samples: 0,
+        contact_shadows: false,
+        ..Quality::HIGH
+    };
+    let mut pictures = Vec::new();
+    for near in [0.1, 0.01] {
+        let proj = perspective(50f32.to_radians(), aspect, near, None);
+        let mut r = scene(w, h, quality, (view, proj, eye));
+        r.set_sun(&sun);
+        r.set_sun_glare(1.0);
+        settle(&mut r);
+        let p = capture(&mut r, w, h);
+        save(&format!("sky-6km-near-{near:.2}"), &p, w, h);
+        pictures.push(p);
+    }
+    let n = box_pixels(&pictures[0], &pictures[1]);
+    let share = 100.0 * n as f32 / (w * h) as f32;
+    println!(
+        "the sky from (6000, 1.7, 6000), near 0.1 m against 0.01 m: {n} of {} pixels ({share:.3} %) differ by more than 8",
+        w * h
+    );
+    assert!(share <= 0.25, "{n} pixels ({share:.3} %) differ");
 }
 
 #[test]

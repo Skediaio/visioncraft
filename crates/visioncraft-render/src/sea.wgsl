@@ -527,8 +527,7 @@ fn vs_sea_wet(@builtin(vertex_index) vi: u32) -> Varying {
 fn sea_wet_world(pixel: vec2<f32>) -> vec4<f32> {
     let below = textureLoad(linear_depth, vec2<i32>(pixel), 0).r;
     let ndc = vec2<f32>(pixel.x * g.viewport.z * 2.0 - 1.0, 1.0 - pixel.y * g.viewport.w * 2.0);
-    let h = g.inv_view_proj * vec4<f32>(ndc, 0.5, 1.0);
-    let ray = normalize(h.xyz / h.w - g.camera.xyz);
+    let ray = normalize(ndc_ray(ndc));
     let forward = -normalize(vec3<f32>(g.view[0][2], g.view[1][2], g.view[2][2]));
     let world = g.camera.xyz + ray * (below / max(dot(ray, forward), 1e-3));
     return vec4<f32>(world, select(1.0, 0.0, below > SKY_DEPTH * 0.5));
