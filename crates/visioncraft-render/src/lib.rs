@@ -1431,15 +1431,21 @@ impl Batches {
         }
     }
 
-    /// One draw per batch (by tag and pipeline, then front to back), all gathered: each run's
-    /// pool indices go into `gather` with its material row, nearest first (a single run too: the
-    /// draw then needs no slot with a material, and every batch draws the same way).
+    /// One draw per batch (by tag and pipeline, then by arena, front to back within it), all
+    /// gathered: each run's pool indices go into `gather` with its material row, nearest first
+    /// (a single run too: the draw then needs no slot with a material, and every batch draws the
+    /// same way). The arena comes before the distance: a pass binds another arena's buffers at
+    /// every switch and an indirect run ends there, so with several arenas that is once a
+    /// pipeline and not once a draw; within an arena the draws stay front to back, and a draw
+    /// without a mesh (impostor quads) binds no arena and comes last.
     fn emit(&mut self, draws: &mut Vec<Draw>, gather: &mut batch::GatherList) {
         self.index.clear();
         let mut list = std::mem::take(&mut self.list);
+        let arena = |b: &Batch| b.draw.mesh.map_or(u32::MAX, |m| m.arena);
         list.sort_by(|a, b| {
             (a.tag, a.draw.pipe)
                 .cmp(&(b.tag, b.draw.pipe))
+                .then_with(|| arena(a).cmp(&arena(b)))
                 .then(a.first.total_cmp(&b.first))
         });
         for mut b in list {
@@ -12866,6 +12872,76 @@ mod tests {
         assert!(args.is_empty(), "every draw direct");
     }
 
+    /// Within a tag and pipeline the batches draw by arena, nearest first in each: a pass binds
+    /// another arena's buffers at every switch and an indirect run ends there, so with several
+    /// arenas the switches are one a pipeline (and one a skin stream), not one a draw. (Before:
+    /// by distance alone, so the meshes of two arenas alternated and nearly every draw switched,
+    /// as the town's frame did: 453 shadow calls for five arenas.)
+    #[test]
+    fn batches_draw_by_arena_then_front_to_back() {
+        let mesh = |id: u32, arena: u32| DrawMesh {
+            id,
+            arena,
+            range: batch::Span::new(0, 12),
+            base_vertex: 0,
+        };
+        let mut b = Batches::default();
+        for (id, arena, first) in [
+            (0, 0, 5.0),
+            (1, 1, 1.0),
+            (2, 0, 2.0),
+            (3, 1, 4.0),
+            (4, 0, 9.0),
+        ] {
+            b.list.push(Batch {
+                tag: 0,
+                draw: Draw {
+                    pipe: Pipe::Depth(0),
+                    g1: None,
+                    g2: None,
+                    mesh: Some(mesh(id, arena)),
+                    vertices: 12,
+                    src: Src::Pool,
+                    instances: 0..1,
+                    triangles: 4,
+                    view: false,
+                },
+                first,
+                runs: vec![(first, id, 1, 0)],
+            });
+        }
+        // A draw without a mesh (impostor quads) binds no arena: after the meshes'.
+        b.list.push(Batch {
+            tag: 0,
+            draw: Draw {
+                pipe: Pipe::Depth(0),
+                g1: None,
+                g2: None,
+                mesh: None,
+                vertices: 4,
+                src: Src::Pool,
+                instances: 0..1,
+                triangles: 2,
+                view: false,
+            },
+            first: 0.0,
+            runs: vec![(0.0, 0, 1, 0)],
+        });
+        let (mut draws, mut gather) = (Vec::new(), batch::GatherList::default());
+        b.emit(&mut draws, &mut gather);
+        let order: Vec<Option<u32>> = draws.iter().map(|d| d.mesh.map(|m| m.id)).collect();
+        assert_eq!(
+            order,
+            vec![Some(2), Some(0), Some(4), Some(1), Some(3), None],
+            "arena 0 nearest first, then arena 1, then what has no arena"
+        );
+        assert_eq!(
+            Calls::new(&draws, true).collect::<Vec<_>>(),
+            vec![(0, 3), (3, 2), (5, 1)],
+            "one run an arena"
+        );
+    }
+
     /// Forty meshes of one texture set: the forward pass issues one call for them all (a run
     /// through the indirect buffer), so `pass_calls` is below `pass_draws`; with the direct
     /// fallback every draw is a call, and the picture is the same.
@@ -15687,11 +15763,14 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         );
         let picture = settled(&mut r, &device, &queue, "limit-plain");
         let stats = r.stats();
+        let had = r.arena_binds.get();
+        frame(&device, &queue, &mut r);
+        let binds = r.arena_binds.get() - had;
         let (draws, calls, triangles) = pass_of(&stats, "forward");
         let (_, reserved_calls, reserved_triangles) = pass_of(&reserved.stats(), "forward");
         eprintln!(
-            "forward: {draws} draws in {calls} calls, {triangles} triangles, {} arena binds a frame (reserved: {reserved_calls} calls)",
-            r.arena_binds.get()
+            "forward: {draws} draws in {calls} calls, {triangles} triangles (reserved: {reserved_calls} calls); {binds} arena binds in a frame for {} arenas",
+            arenas.len()
         );
         // No growth by copy ends past the limit, and as each copies buffers smaller than what
         // the arenas hold at the end (a geometric sum, the index side apart), a scene's uploads
@@ -15714,6 +15793,21 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         assert_eq!(draws, meshes, "every mesh draws once");
         assert_eq!(triangles, u64::from(meshes) * u64::from(tiles) * 2);
         assert_eq!(reserved_triangles, triangles);
+        // One indirect run an arena in the forward pass (and the sky): the arena binds of a
+        // frame are four a pass an arena.
+        assert!(
+            calls as usize <= arenas.len() + 1,
+            "{calls} calls for {} arenas",
+            arenas.len()
+        );
+        // ... and a frame binds each arena's four buffers once a pass (six passes draw a batch
+        // at most: two shadow cascades, the depth pre-pass, the forward pass, a reflection, the
+        // snow cover map), not once a draw.
+        assert!(
+            binds <= 4 * (arenas.len() as u32) * 6,
+            "{binds} arena binds in a frame for {} arenas",
+            arenas.len()
+        );
         assert_same_picture(
             &picture,
             &reference,
@@ -15834,6 +15928,32 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         )
     }
 
+    /// What buffer copies cost on this device: the device's largest buffer copied `times`
+    /// times into another fresh one (over and over: `times` buffers' worth read and written),
+    /// in one submission, timed to the poll.
+    fn copy_cost(device: &wgpu::Device, queue: &wgpu::Queue, times: u32) -> f64 {
+        let bytes = device.limits().max_buffer_size;
+        let make = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let (from, to) = (make(), make());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for _ in 0..times {
+            encoder.copy_buffer_to_buffer(&from, 0, &to, 0, bytes);
+        }
+        let start = std::time::Instant::now();
+        queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        start.elapsed().as_secs_f64()
+    }
+
     /// One item per mesh of `r` and a camera `extent` metres each way that sees them all; the
     /// second frame's draws, calls and arena binds.
     fn frame_bench(r: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, extent: f32) {
@@ -15878,6 +15998,17 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         let (v, i) = totals(&town);
         eprintln!("town: {} meshes, {v} vertices, {i} indices", town.len());
         let small = small_meshes();
+        // What the growths' copies would cost: seven of the largest buffer (the 1.8 GB the
+        // growth by copy copied for the town), twice.
+        for _ in 0..2 {
+            let secs = copy_cost(&device, &queue, 7);
+            eprintln!(
+                "bench copies: {} x the largest buffer, {:.3} s ({:.1} GB/s)",
+                7,
+                secs,
+                7.0 * device.limits().max_buffer_size as f64 / secs / 1e9
+            );
+        }
         let variants = [("plain", false), ("reserve", true)];
         for (name, meshes) in [("small", &small[..]), ("town", &town[..])] {
             // The packing alone (the CPU side of `add_mesh`), nothing uploaded.
