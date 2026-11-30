@@ -3,6 +3,51 @@
 What was decided for VisionCraft, why, what was rejected instead, and when to look at it again.
 One dated section per decision, newest first.
 
+## Skinning reads its joint palettes in the vertex stage, and poses normals as it poses positions
+
+*Decided 30 November 2026 (v14), written down on the lane's review (v14c).*
+
+**What.** Two things about GPU skinning (`Renderer::add_skinned_item`) that are not obvious from
+the code.
+
+*(a) The palettes are one read-only storage buffer, read in the **vertex stage** (group 0,
+binding 9 of every pass's globals).* That is core WebGPU only. WebGPU's compatibility mode, the
+subset that runs on OpenGL ES 3.1 and D3D11, gives `maxStorageBuffersInVertexStage` a default of
+zero (restriction 18 of the gpuweb proposal: GLES 3.1 allows no storage blocks in a vertex
+shader, and many devices in the field have none), so the globals' bind group layout does not
+validate there; and on wgpu's own GLES backend the buffer only exists where the driver reports
+vertex storage blocks (`DownlevelFlags::VERTEX_STORAGE`). The binding is in every renderer's
+layout, skinned items or not: **VisionCraft needs a core WebGPU implementation** (Chromium on
+Vulkan, Metal or D3D12), on every page it is embedded in.
+
+*(b) A skinned normal is `normalize(sum_k w_k * mat3(P[j_k]) * n)`: the palette matrix is
+applied to the normal as it is, with **no inverse transpose**.* This assumes rigid joints (a
+rotation and a translation each: GameCraft's skeleton) and a uniform scale in the palette. Under
+a shear or a non-uniform scale in a joint matrix the positions are right and the normals are
+not (too long or short across the squash), so the shading of a squashed part is off.
+
+**Why.** *(a)* One storage binding in group 0 costs no pipeline a fifth bind group and lets the
+gathered batches draw a whole crowd in one call, whatever joints each character is on. The
+alternatives are worse: palettes as instance attributes (a joint matrix is four `vec4`: 296
+attributes for GameCraft's 74 joints, where a vertex layout allows 16), or a uniform buffer
+with a dynamic offset per character, which is one draw per instance. *(b)* One WGSL function (`skin`) poses a vertex for the depth
+pre-pass, the shadow passes and the forward pass with the same expression in the same order
+(`@invariant` depth, the forward pass's Equal test). An inverse transpose would be three more
+matrix multiplies per joint per vertex in each of them, or a second matrix per joint uploaded,
+for a difference no rigid skeleton can show.
+
+**Rejected.** *(a)* A uniform buffer per character with dynamic offsets (no batching);
+conditional layouts for compatibility mode (a second renderer to keep and to test on hardware
+nobody here has). *(b)* A 3x3 inverse transpose per joint in the palette (twice the bytes and
+the uploads); the inverse in the vertex stage (a 4x4 inverse per joint per vertex).
+
+**Revisit when** *(a)* a compatibility-mode device (an old Android phone, a school PC without
+D3D12) must show the scene at all: the layout can be made without binding 9 where
+`max_storage_buffers_in_vertex_stage` is zero, and characters then draw unskinned or not at all;
+*(b)* a host poses a joint with a non-uniform scale or a shear that shows (a squash-and-stretch
+rig): `MeshSkin` can grow an optional normal matrix per joint, which `skin` uses when the
+stream says so.
+
 ## Skinned items stay out of the cached far shadow cascade and out of the snow cover map
 
 *Decided 30 November 2026 (v14), agreed with GameCraft; the snow cover map added the same day

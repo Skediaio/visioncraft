@@ -55,8 +55,9 @@
 //! bind matrix), which the host computes and hands over as often as each frame
 //! (`set_instance_palette`); the renderer only applies it, in the vertex stage (common.wgsl
 //! `skin`), in every pass a mesh draw has. The palettes sit in one storage buffer bound in group
-//! 0; the base of an instance's palette (its first matrix's index) rides in the `m3.w` of its
-//! matrix, as bits. An item's bounds are the union of its joints' bind-space boxes moved by the
+//! 0 (a vertex-stage storage buffer: core WebGPU only, `docs/decisions.md`); the base of an
+//! instance's palette (its first matrix's index) rides in the `m3.w` of its matrix, as bits.
+//! An item's bounds are the union of its joints' bind-space boxes moved by the
 //! palette, so culling and the shadow maps follow a pose: a palette change is a move
 //! (`stale_moved`), making stale once a frame the maps the old or new shadow can be sampled in.
 //! Skinned items never cast into the cached far cascade and are in no snow cover map
@@ -4453,10 +4454,13 @@ impl Renderer {
 
     /// Instance `index`'s joint palette (instances numbered as [`Self::set_instance`] counts
     /// them): `palette[j] = G[j] * IBM[j]`, the posed model-space transform of joint `j` times its
-    /// inverse bind matrix, finite and affine, as many matrices as the mesh's `MeshSkin::palette`. A vertex
-    /// goes to `sum_k w_k * P[j_k] * v`, its normal to `normalize(sum_k w_k * mat3(P[j_k]) * n)`
-    /// (common.wgsl `skin`: no inverse transpose, as the joints are rigid and the instance's
-    /// scale uniform), and through the instance matrix as every vertex does.
+    /// inverse bind matrix, finite and affine, as many matrices as the mesh's `MeshSkin::palette`.
+    /// A vertex goes to `sum_k w_k * P[j_k] * v`, its normal to
+    /// `normalize(sum_k w_k * mat3(P[j_k]) * n)`, and through the instance matrix as every
+    /// vertex does. The normal gets no inverse transpose (common.wgsl `skin`): this assumes
+    /// rigid joints, a rotation and a translation each, and a uniform scale; under a shear or a
+    /// non-uniform scale in a joint matrix the positions are right and the normals are not
+    /// (`docs/decisions.md`).
     ///
     /// A change is a move ([`Self::set_instance`]): the item's bounds follow the palette, and the
     /// shadow maps its old or new shadow can be sampled in are made stale, once a frame, however
@@ -8872,7 +8876,8 @@ impl Layouts {
                     texture_entry(7, filterable, D::D3, false),
                     texture_entry(8, filterable, D::D3, false),
                     // The joint palettes of the skinned items' instances (common.wgsl `palettes`),
-                    // read in the vertex stage.
+                    // read in the vertex stage: core WebGPU only (compatibility mode and GLES
+                    // allow no storage buffer there, `docs/decisions.md`).
                     wgpu::BindGroupLayoutEntry {
                         binding: 9,
                         visibility: wgpu::ShaderStages::VERTEX,
