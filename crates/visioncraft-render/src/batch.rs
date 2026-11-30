@@ -331,9 +331,10 @@ impl MeshRanges {
         [max_v, max_i]: [u64; 2],
     ) -> Range<usize> {
         let first = self.arenas.len();
-        if self.arenas.last().is_some_and(|(v, ix)| {
-            u64::from(v.room()) >= vertices && u64::from(ix.room()) >= indices
-        }) {
+        if self
+            .free_room()
+            .is_some_and(|(v, ix)| u64::from(v) >= vertices && u64::from(ix) >= indices)
+        {
             return first..first;
         }
         let count = vertices.div_ceil(max_v).max(indices.div_ceil(max_i));
