@@ -11198,7 +11198,12 @@ mod tests {
     /// The mover of the reflection scene: a 2 m box, `i` steps of 2 cm to the side, floating
     /// with its base 5 m up, 12 m ahead.
     fn floating(i: u32) -> Mat4 {
-        Mat4::from_translation(Vec3::new(0.02 * i as f32, 5.0, 12.0))
+        floating_at(12.0, i)
+    }
+
+    /// `floating`, `ahead` metres ahead.
+    fn floating_at(ahead: f32, i: u32) -> Mat4 {
+        Mat4::from_translation(Vec3::new(0.02 * i as f32, 5.0, ahead))
     }
 
     /// A scene for the planar reflection of the walking tests: no ground, the sea at y = 0
@@ -11212,6 +11217,27 @@ mod tests {
     /// behind the eye throws the box's shadow onto the water 16 to 20 m ahead: in the third
     /// cascade's range (10.3 to 24 m).
     fn floating_scene_on(device: &wgpu::Device, queue: &wgpu::Queue) -> (Renderer, ItemId) {
+        floating_scene_ahead(device, queue, 12.0)
+    }
+
+    /// `floating_scene_on` with the box `ahead` metres ahead.
+    fn floating_scene_ahead(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ahead: f32,
+    ) -> (Renderer, ItemId) {
+        floating_scene(device, queue, ahead, 5.0, Vec3::splat(2.0))
+    }
+
+    /// The reflection scene with a box of `size`, `ahead` metres ahead and its base `base`
+    /// metres up.
+    fn floating_scene(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ahead: f32,
+        base: f32,
+        size: Vec3,
+    ) -> (Renderer, ItemId) {
         let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
         r.resize(64, 36);
         r.set_quality(Quality::HIGH);
@@ -11219,9 +11245,13 @@ mod tests {
         r.set_sun(&Sun::from_angles(20.0, 45.0));
         let material = r.add_material(&Material::default());
         let mut m = demo::MeshData::default();
-        m.add_box(Vec3::ZERO, Vec3::splat(2.0));
+        m.add_box(Vec3::ZERO, size);
         let mesh = r.add_mesh(&m.mesh()).expect("mesh");
-        let mover = r.add_item(mesh, material, &[floating(0)]);
+        let mover = r.add_item(
+            mesh,
+            material,
+            &[Mat4::from_translation(Vec3::new(0.0, base, ahead))],
+        );
         let (view, proj, eye) = walking_camera(0, 15.0);
         r.set_camera(view, proj, eye);
         (r, mover)
@@ -11348,6 +11378,253 @@ mod tests {
             60,
         );
     }
+
+    /// A pond before the walking camera, 2 cm over the ground: from 1.5 to 9 m ahead and 6 m
+    /// wide. A camera 1.7 m up that looks 15 degrees down sees the ground from 2 m outward,
+    /// so the pond stays in view through the walk (the eye ends 1.8 m ahead), and the mirror
+    /// image of a door hinged 4 m ahead (seen 1.8 m ahead to its foot) lies on it. It has a
+    /// planar pass at HIGH (`Quality::water_planes`).
+    fn pond(r: &mut Renderer) {
+        let mut m = demo::MeshData::default();
+        m.add_quad(
+            [
+                Vec3::new(-3.0, 0.02, 1.5),
+                Vec3::new(-3.0, 0.02, 9.0),
+                Vec3::new(3.0, 0.02, 9.0),
+                Vec3::new(3.0, 0.02, 1.5),
+            ],
+            [[0.0; 2]; 4],
+        );
+        let mesh = r.add_mesh(&m.mesh()).expect("water");
+        let water = r.add_material(&Material {
+            base_color: [0.02, 0.04, 0.03, 0.45],
+            roughness: 0.05,
+            surface: Surface::Water,
+            ..Default::default()
+        });
+        r.add_item(mesh, water, &[Mat4::IDENTITY]);
+    }
+
+    /// How many of 60 frames of the walk (`walking_camera(i, down)`, the mover where `pose(i)`
+    /// puts it) drew each cascade's map, and in how many a water surface had a planar pass: a
+    /// map drawn with the frame's view has a new matrix (`cascade_rendered`); the far one is
+    /// counted by the renderer (`far_draws`).
+    fn map_draws(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        r: &mut Renderer,
+        mover: ItemId,
+        down: f32,
+        pose: &dyn Fn(u32) -> Mat4,
+    ) -> ([u32; shadow::MAX_CASCADES], u32) {
+        let mut draws = [0; shadow::MAX_CASCADES];
+        let mut planar = 0;
+        let far = r.far_draws;
+        for i in 1..=60 {
+            let before = r.cascade_rendered;
+            let (view, proj, eye) = walking_camera(i, down);
+            r.set_camera(view, proj, eye);
+            r.set_instance(mover, 0, pose(i));
+            frame(device, queue, r);
+            planar += u32::from(r.stats().water.iter().any(|w| w.tier == WaterTier::Planar));
+            for (d, (now, was)) in draws.iter_mut().zip(r.cascade_rendered.iter().zip(&before)) {
+                *d += u32::from(now != was);
+            }
+        }
+        draws[r.cascades().count - 1] = r.far_draws - far;
+        (draws, planar)
+    }
+
+    /// Through `render`, at HIGH, with a pond before the walking camera (a planar pass in
+    /// every frame): a door 4 m ahead swings through the walk, its mirror image on the pond.
+    /// The camera's own view marks the second map every frame (the door's shadow lies in its
+    /// range) and has the third drawn each frame it lags, in the far one's place (v13); the far
+    /// map is drawn in no frame. The reflection's view, in which nothing used to be sealed
+    /// after the first cascade, marked the third map every frame and had the far map drawn
+    /// every frame (`far_dirty_sampled`): per cascade `[60, 60, 60, 60]` frames on `42fe700`.
+    /// The reflection seals as the camera's view does: the door's shadow lies in the second
+    /// map's slice, and in none of the third's (its mirror image is 2 to 6 m away, the third's
+    /// slice starts 10.3 m away), so the far map is drawn in no frame, as in the walk without
+    /// the pond.
+    #[test]
+    fn a_walk_by_a_pond_draws_the_maps_the_walk_without_it_does() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let (mut r, mover) = walking_scene_on(&device, &queue, swinging(4.0, 0));
+        pond(&mut r);
+        frame(&device, &queue, &mut r);
+        assert!(
+            r.stats().water.iter().any(|w| w.tier == WaterTier::Planar),
+            "the pond has a planar pass: {:?}",
+            r.stats().water
+        );
+        let (draws, planar) =
+            map_draws(&device, &queue, &mut r, mover, 15.0, &|i| swinging(4.0, i));
+        assert_eq!(planar, 60, "the pond's planar pass through the walk");
+        assert_eq!(
+            draws,
+            [60, 60, 60, 0],
+            "per cascade, the frames its map was drawn in (on 42fe700: [60, 60, 60, 60])"
+        );
+    }
+
+    /// The floating box the camera's own view does not see (`floating_scene_on`): the
+    /// reflection shades its mirror image from the third cascade, in its own range, and the
+    /// shadow it throws onto the water (17 to 21 m away in the reflection, 16 to 20 m in the
+    /// camera's view) from the third too: that map is drawn in every frame. The far cascade
+    /// both lie below: through the third map's gap its map was drawn in every frame on
+    /// `42fe700` (nothing sealed in a reflection), and in none now. The second map is drawn in
+    /// every frame as well: the shadow's box, round the caster and its shadow on the water,
+    /// is in the camera's view and reaches from 9.9 m away (the box's near face, though out
+    /// of view: the second cascade's blend band). A box 30 m ahead lies in the far cascade's
+    /// own range in the reflection, and the far map is drawn in every frame for it: the guard
+    /// against sealing too much.
+    #[test]
+    fn a_mover_seen_only_in_the_water_spares_the_far_map_below_its_range() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let (mut r, mover) = floating_scene_on(&device, &queue);
+        frame(&device, &queue, &mut r);
+        let (draws, planar) = map_draws(&device, &queue, &mut r, mover, 15.0, &floating);
+        assert_eq!(planar, 60, "the sea's planar pass through the walk");
+        assert_eq!(
+            draws,
+            [60, 60, 60, 0],
+            "a box 12 m ahead: per cascade, the frames its map was drawn in (on 42fe700: \
+             [60, 30, 60, 60])"
+        );
+        let (mut r, mover) = floating_scene_ahead(&device, &queue, 30.0);
+        frame(&device, &queue, &mut r);
+        assert_eq!(
+            map_draws(&device, &queue, &mut r, mover, 15.0, &|i| floating_at(
+                30.0, i
+            ))
+            .0,
+            [60, 30, 30, 60],
+            "a box 30 m ahead: the far cascade's own range in the reflection, drawn every frame"
+        );
+    }
+
+    /// The same by a pond: the walking scene with the pond, the door 4 m ahead swinging. Every
+    /// frame is a full redraw's, the reflection included.
+    #[test]
+    fn every_frame_of_the_walk_by_a_pond_is_a_full_redraw_s() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        assert_the_walk_is_a_full_redraw_s(
+            &device,
+            &queue,
+            || {
+                let (mut r, mover) = walking_scene_on(&device, &queue, swinging(4.0, 0));
+                pond(&mut r);
+                (r, mover)
+            },
+            |i| walking_camera(i, 15.0),
+            &|i| swinging(4.0, i),
+            60,
+        );
+    }
+
+    /// The mover of the slab reflection scene: a slab 2 by 0.5 by 2 m, 5 m ahead, its base 4 m
+    /// up, sliding 10 cm a frame to the side.
+    fn slab(i: u32) -> Mat4 {
+        Mat4::from_translation(Vec3::new(0.1 * i as f32, 4.0, 5.0))
+    }
+
+    /// The slab reflection scene: no ground, the sea, the slab (`slab`), for the walking camera
+    /// 15 degrees down.
+    fn slab_scene_on(device: &wgpu::Device, queue: &wgpu::Queue) -> (Renderer, ItemId) {
+        let (mut r, mover) = floating_scene(device, queue, 5.0, 4.0, Vec3::new(2.0, 0.5, 2.0));
+        r.set_instance(mover, 0, slab(0));
+        (r, mover)
+    }
+
+    /// A sea the sun lights visibly (`calm_sea`'s is dark: on it a shadow is less than a shade
+    /// to the eye), for the picture test of a shadow thrown onto the water.
+    fn bright_sea() -> Sea {
+        Sea {
+            color: [0.5, 0.47, 0.38],
+            turbidity: 0.9,
+            foam: 0.0,
+            ..calm_sea()
+        }
+    }
+
+    /// A floating mover's shadow on the water is its shadow too. The slab of `slab_scene_on`
+    /// is above the camera's view (15 degrees down: its base 2.3 m over the eye, 4 m ahead at
+    /// the nearest); the sun at 45 degrees from behind the eye throws its shadow onto the
+    /// water 7 to 11 m ahead, which the camera sees, in the third cascade's range (from
+    /// 9.4 m). Its mirror image, and the short shadow the slab would throw onto a floor at its
+    /// own base, are under 8.8 m away in the reflection (the second cascade's range): with the
+    /// reflection sealed, they no longer have the third map marked, and only the shadow's
+    /// reach down to the water does. The reach used to stop at the lowest
+    /// ground there was, the scene's bottom, the box's own base, and the base's over-marking
+    /// of every cascade up to the mirror image's depth hid it. The third frame of the walk is
+    /// the third map's lagging one (its alternate frame): it is drawn with the frame's view
+    /// for that shadow, and the far map in none (the shadow lies below its range).
+    #[test]
+    fn a_shadow_thrown_onto_the_water_marks_the_cascade_it_is_sampled_from() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let (mut r, mover) = slab_scene_on(&device, &queue);
+        for i in 0..=1 {
+            let (view, proj, eye) = walking_camera(i, 15.0);
+            r.set_camera(view, proj, eye);
+            r.set_instance(mover, 0, slab(i));
+            frame(&device, &queue, &mut r);
+        }
+        assert!(
+            r.stats().water.iter().any(|w| w.tier == WaterTier::Planar),
+            "the sea has a planar pass: {:?}",
+            r.stats().water
+        );
+        let b = r.items[mover.0 as usize].as_ref().unwrap().bounds.unwrap();
+        let cascades = r.cascades();
+        assert!(
+            (0..cascades.count).all(|c| !r.shade_view(r.view, &cascades).shades_from(
+                b,
+                c,
+                &cascades.splits
+            )),
+            "the camera's own view shades from no cascade at the box"
+        );
+        let (far_draws, third) = (r.far_draws, r.cascade_rendered[2]);
+        assert!(
+            !cascade_refresh(2, 4, false, false, true, r.frame + 1, false, false, true),
+            "the frame to come is not the third map's"
+        );
+        let (view, proj, eye) = walking_camera(2, 15.0);
+        r.set_camera(view, proj, eye);
+        r.set_instance(mover, 0, slab(2));
+        frame(&device, &queue, &mut r);
+        assert_ne!(
+            r.cascade_rendered[2], third,
+            "the third map, lagging, is drawn for the shadow on the water"
+        );
+        assert_eq!(
+            r.cascade_rendered[2],
+            Some(r.cascades().view_proj[2]),
+            "with the frame's view"
+        );
+        assert_eq!(r.far_draws, far_draws, "the far map is spared");
+    }
+
+    /// The scene of `a_shadow_thrown_onto_the_water_marks_the_cascade_it_is_sampled_from`
+    /// over a sea the sun lights (`bright_sea`), through 60 frames of the walk: every frame is
+    /// a full redraw's, the shadow on the water included.
+    #[test]
+    fn every_frame_of_the_walk_over_water_is_a_full_redraw_s_for_a_shadow_on_the_water() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        assert_the_walk_is_a_full_redraw_s(
+            &device,
+            &queue,
+            || {
+                let (mut r, mover) = slab_scene_on(&device, &queue);
+                r.set_sea(Some(bright_sea()));
+                (r, mover)
+            },
+            |i| walking_camera(i, 15.0),
+            &slab,
+            60,
+        );
+    }
+
     /// A mover the far map is spared for, because no view of the frame samples its shadow
     /// from the far cascade, is not lost: its reach is kept (`far_dirty`) and the frame a view
     /// samples it in draws the far map again. A door's clip playing 30 m behind the camera (in
