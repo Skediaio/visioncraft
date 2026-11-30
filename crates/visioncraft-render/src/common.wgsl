@@ -134,6 +134,41 @@ struct Globals {
 // Voxels per metre (sky_volume.rs `VOXEL_M` is 0.2 m); a cell is 1 / g.sky_vol.w metres.
 const VOXELS_PER_M: f32 = 5.0;
 
+// ---- skinning -----------------------------------------------------------------
+//
+// The joint palettes of the skinned items' instances (lib.rs `Renderer::add_skinned_item`,
+// `set_instance_palette`): one mat4x4 a joint, read in the vertex stage. The `m3.w` of a
+// skinned instance carries, as its bits, the index of its palette's first matrix (scene.wgsl
+// `palette_base`); a plain one has 1.0 there, and nothing reads it.
+@group(0) @binding(9) var<storage, read> palettes: array<mat4x4<f32>>;
+
+// A vertex and its normal after `skin`.
+struct Skinned {
+    position: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+// Linear-blend skinning of a vertex against a palette: its four joints `joints` (rows of the
+// palette at `base`) move `position` by their palette matrices P, the joint's posed model-space
+// transform times its inverse bind matrix, weighted by `weights` (0..1, summing to 1):
+//   v' = sum_k w_k * P[j_k] v        n' = normalize(sum_k w_k * mat3(P[j_k]) n)
+// The normal takes the blended 3x3 as it is, with no inverse transpose: the joints are rigid
+// and the instance's scale uniform (GameCraft's characters), under which the inverse transpose
+// of a rotation is the rotation itself. Every skinned vertex stage goes through this one
+// function (scene.wgsl `skinned_world`), so the depth pre-pass, the shadow maps and the forward
+// pass put a skinned vertex in the same place.
+fn skin(position: vec3<f32>, normal: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>, base: u32) -> Skinned {
+    let p0 = palettes[base + joints.x];
+    let p1 = palettes[base + joints.y];
+    let p2 = palettes[base + joints.z];
+    let p3 = palettes[base + joints.w];
+    let h = vec4<f32>(position, 1.0);
+    let n = vec4<f32>(normal, 0.0);
+    let p = p0 * h * weights.x + p1 * h * weights.y + p2 * h * weights.z + p3 * h * weights.w;
+    let k = p0 * n * weights.x + p1 * n * weights.y + p2 * n * weights.z + p3 * n * weights.w;
+    return Skinned(p.xyz, normalize(k.xyz));
+}
+
 // The sky volume (`sky`: visible fraction a0, mean visible direction a) and its room light
 // (`room`, see `room_vis`) for a surface at `world` facing `n`: the eight samples round the
 // point half a cell in front of the surface, weighted trilinearly but leaving out those behind

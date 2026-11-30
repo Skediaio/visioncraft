@@ -528,7 +528,7 @@ impl Host for Bound<'_, '_> {
         };
         let files = |file: &str| {
             if let Some(kept) = library.kept(file) {
-                return Ok(Held::Loaded(kept.anim.clone(), kept.nodes.clone()));
+                return Ok(Held::Loaded(kept.anim.clone()));
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(bytes) = store.library_file(file) {
@@ -1065,7 +1065,7 @@ mod tests {
             &json!({"model": "vc-bollard"}),
         )
         .unwrap_or_else(|e| panic!("query.clips: {e}"));
-        assert_eq!(r, json!({"clips": [], "warnings": []}));
+        assert_eq!(r, json!({"clips": [], "warnings": [], "skin": null}));
     }
 
     /// A catalogue asset's levels in a window (a browser has no file to read them again from):

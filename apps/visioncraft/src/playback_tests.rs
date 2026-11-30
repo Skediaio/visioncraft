@@ -722,3 +722,155 @@ fn nothing_is_posed_until_the_first_level_is_known() {
         "the lid moved once the first level was evicted: {n} pixels differ in {region:?}"
     );
 }
+
+/// Whether any pixel within one of `p` differs by more than `tolerance` between two frames.
+fn differs(a: &[u8], b: &[u8], p: (f32, f32), tolerance: u8) -> bool {
+    let (x, y) = (p.0 as i32, p.1 as i32);
+    (x - 1..=x + 1).any(|i| {
+        (y - 1..=y + 1).any(|j| {
+            [i, j].iter().all(|v| *v >= 0) && i < W as i32 && j < H as i32 && {
+                let at = (j * W as i32 + i) as usize * 4;
+                (0..4).any(|c| a[at + c].abs_diff(b[at + c]) > tolerance)
+            }
+        })
+    })
+}
+
+/// A studio with the test bar (two joints, a skin, a clip that bends it) imported and placed
+/// once at the origin, looking at it from the south. The bar stands on the ground: the file has
+/// it a metre up, and an imported object is lowered to its lowest point.
+fn bar_studio() -> Option<(wgpu::Device, wgpu::Queue, Studio)> {
+    let (device, queue, mut s) = studio()?;
+    let bytes = crate::gltf_load::tests::bar().finish();
+    let asset = s.import_object("Bar", bytes).expect("the bar imports");
+    assert_eq!(asset, "user:uo1");
+    s.session
+        .run(
+            "planting.add_single",
+            serde_json::json!({"name": "Bar", "asset": asset, "position": [0, 0, 0]}),
+        )
+        .unwrap();
+    s.camera.fov_y = 30f32.to_radians();
+    s.camera
+        .look_from(Vec3::new(1.0, 1.0, 8.0), Vec3::new(1.0, 0.5, 0.0));
+    s.settle_for_picture();
+    assert_eq!(s.scene.library.resident_models(), 1, "the bar is loaded");
+    assert_eq!(s.scene.skinned_items(), 1, "the bar is one skinned item");
+    assert_eq!(
+        s.scene.animated_parts(),
+        1,
+        "and nothing else: its joints have no triangles"
+    );
+    Some((device, queue, s))
+}
+
+/// The bar bends on its clip, on the GPU: the far half leaves its place and stands up from the
+/// seam, the near half stays, the end holds, and stopped the rest pose is back.
+#[test]
+fn the_bar_bends_on_its_clip() {
+    let Some((device, queue, mut s)) = bar_studio() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    // Where things are in the world: the bar 0..2 m along x, a quarter high on the ground;
+    // bent, its far half stands from the seam (1, 0, 0) up to (1, 1, 0), a quarter towards -x.
+    let far = pixel(&s, Vec3::new(1.5, 0.125, 0.0));
+    let near = pixel(&s, Vec3::new(0.4, 0.125, 0.0));
+    let up = pixel(&s, Vec3::new(0.875, 0.6, 0.0));
+    let above_near = pixel(&s, Vec3::new(0.4, 0.6, 0.0));
+    let clips = BTreeMap::from([("user:uo1".to_string(), 0)]);
+    assert!(
+        !s.playback
+            .play(ClipTarget::all("g1"), clips, "bend", 0.0, false, 1.0)
+    );
+    let at_start = frame(&mut s, &device, &queue, 0.0);
+    let half = frame(&mut s, &device, &queue, 0.5);
+    let end = frame(&mut s, &device, &queue, 1.0);
+    let held = frame(&mut s, &device, &queue, 9.0);
+    save("bar_t0", &at_start);
+    save("bar_t05", &half);
+    save("bar_t1", &end);
+    // The far half left its place and stands up; the near half and the air above it are as
+    // they were.
+    assert!(
+        differs(&at_start, &end, far, 6),
+        "the far half is gone from its place"
+    );
+    assert!(
+        differs(&at_start, &end, up, 6),
+        "the far half stands up from the seam"
+    );
+    assert!(
+        !differs(&at_start, &end, near, 6) && !differs(&at_start, &end, above_near, 6),
+        "the near half stays"
+    );
+    // Half way it is on its way: both places changed, each less than at the end... (the
+    // 45-degree pose is neither the rest nor the end).
+    assert!(differs(&at_start, &half, far, 6), "{far:?}");
+    assert!(differs(&half, &end, up, 6), "{up:?}");
+    let horizon = pixel(&s, Vec3::new(1.0, 0.0, -1.0e4)).1 + 2.0;
+    let below = |a: &[u8], b: &[u8], tolerance: u8| -> usize {
+        changed(a, b, tolerance)
+            .into_iter()
+            .filter(|p| p.1 as f32 >= horizon)
+            .count()
+    };
+    assert!(
+        below(&at_start, &end, 6) > 150,
+        "{} pixels moved",
+        below(&at_start, &end, 6)
+    );
+    // Past the end the pose holds: the same picture, to a few pixels of drifting cloud.
+    assert!(
+        below(&end, &held, 2) < 40,
+        "{} pixels differ between the end and held",
+        below(&end, &held, 2)
+    );
+    // Stopped: the rest pose, the picture at the start again.
+    s.playback.stop(&ClipTarget::all("g1"), None);
+    let rest = frame(&mut s, &device, &queue, 9.1);
+    save("bar_rest", &rest);
+    assert!(
+        below(&at_start, &rest, 6) < 40,
+        "{} pixels differ between the start and the rest after a stop",
+        below(&at_start, &rest, 6)
+    );
+    assert_eq!(s.scene.skinned_items(), 1);
+}
+
+/// A skinned item is posed only while its clip moves: written once at its held pose when the
+/// clip ends, not frame after frame, and once back at rest when it is stopped.
+#[test]
+fn a_skinned_item_is_posed_only_while_its_clip_moves() {
+    let Some((_device, _queue, mut s)) = bar_studio() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    let at = |s: &mut Studio, t: f64| {
+        s.clock = t;
+        s.prepare();
+        s.scene.rig_writes()
+    };
+    let still = at(&mut s, 0.5);
+    assert_eq!(
+        at(&mut s, 0.6),
+        still,
+        "nothing plays: nothing is written (the rest pose is the identity palette)"
+    );
+    let clips = BTreeMap::from([("user:uo1".to_string(), 0)]);
+    s.playback
+        .play(ClipTarget::all("g1"), clips, "bend", 1.0, false, 1.0);
+    let moving = at(&mut s, 1.5);
+    assert_eq!(moving - still, 1, "one palette written");
+    let again = at(&mut s, 1.6);
+    assert_eq!(again, moving + 1, "and again the next frame");
+    // The clip ended at 2 s: the frame after it writes the last pose once, and holds it.
+    let held = at(&mut s, 2.5);
+    assert_eq!(held, again + 1, "the last pose written once");
+    assert_eq!(at(&mut s, 3.0), held, "an ended clip is not written again");
+    assert_eq!(at(&mut s, 9.0), held);
+    s.playback.stop(&ClipTarget::all("g1"), None);
+    let rest = at(&mut s, 9.1);
+    assert_eq!(rest, held + 1, "back at rest, once");
+    assert_eq!(at(&mut s, 9.2), rest);
+}

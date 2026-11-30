@@ -510,6 +510,93 @@ impl Sampler {
     }
 }
 
+// ---- skins ----
+
+/// What a skinned mesh is bound to (glTF 2.0, "Skins"): its joints, nodes of a [`Rig`], and
+/// per joint the inverse bind matrix that brings a vertex of the mesh from its bind space into
+/// the joint's space at the bind pose.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Skin {
+    /// The joints, each a node of the rig (an index into its `rest`).
+    pub joints: Vec<usize>,
+    /// Per joint, its inverse bind matrix (column-major): the identity where the file has none.
+    pub inverse_bind: Vec<Matrix>,
+}
+
+impl Skin {
+    pub fn len(&self) -> usize {
+        self.joints.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.joints.is_empty()
+    }
+}
+
+/// A point through a matrix (column-major, affine: its last row 0, 0, 0, 1).
+pub fn transform_point(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|r| m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r])
+}
+
+/// The joint palette of a skinned mesh at a pose (glTF 2.0, "Skins"), [`palette`] into `out`,
+/// which is filled afresh: no new allocation once it has its length.
+///
+/// Per joint `j` of `skin`: `inverse(mesh_node) * global(j) * inverse_bind[j]`, where `global(j)`
+/// is the joint's matrix in model space at the pose and `inverse_bind[j]` brings a vertex of the
+/// mesh (its bind space) into the joint's space. The palette is in the space of `mesh_node`,
+/// whose inverse is given: the mesh is drawn with that node's transform as its instance matrix,
+/// so a vertex goes to `mesh_node * sum_k w_k * palette[j_k] * v`, which is the glTF rule with
+/// the node's transform kept apart (it cancels: the node's own transform moves nothing).
+pub fn palette_into(
+    mesh_node_inverse: &Matrix,
+    skin: &Skin,
+    global: impl Fn(usize) -> Matrix,
+    out: &mut Vec<Matrix>,
+) {
+    out.clear();
+    for (j, bind) in skin.inverse_bind.iter().enumerate() {
+        out.push(mul(mesh_node_inverse, &mul(&global(j), bind)));
+    }
+}
+
+/// [`palette_into`] in a new vector: the joint palette of `skin` at a pose.
+pub fn palette(
+    mesh_node_inverse: &Matrix,
+    skin: &Skin,
+    global: impl Fn(usize) -> Matrix,
+) -> Vec<Matrix> {
+    let mut out = Vec::with_capacity(skin.len());
+    palette_into(mesh_node_inverse, skin, global, &mut out);
+    out
+}
+
+/// A vertex of a skinned mesh through its palette, as the renderer draws it: the blend of the
+/// vertex through each of its joints' matrices, weighted and normalised to sum to 1 (the
+/// renderer rounds the weights to 16-bit fixed point first). A vertex whose weights are all 0
+/// is moved by joint 0 of the palette alone.
+pub fn skinned(palette: &[Matrix], joints: &[u16; 4], weights: &[f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let sum: f32 = weights.iter().map(|w| w.max(0.0)).sum();
+    let (joints, weights, sum) = if sum == 0.0 {
+        ([0; 4], [1.0, 0.0, 0.0, 0.0], 1.0)
+    } else {
+        (*joints, *weights, sum)
+    };
+    let mut out = [0.0; 3];
+    for (k, &j) in joints.iter().enumerate() {
+        let w = weights[k].max(0.0) / sum;
+        if w == 0.0 {
+            continue;
+        }
+        if let Some(m) = palette.get(j as usize) {
+            let p = transform_point(m, v);
+            for c in 0..3 {
+                out[c] += w * p[c];
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1474,5 +1561,247 @@ mod tests {
             assert_eq!(model_space(&looping, &rest).len(), nodes);
         }
         assert!(samples >= 24_000, "{samples} samples");
+    }
+
+    // ---- skins ----
+
+    /// A translation.
+    fn moved(x: f32, y: f32, z: f32) -> Matrix {
+        let mut m = IDENTITY;
+        m[12..15].copy_from_slice(&[x, y, z]);
+        m
+    }
+
+    /// A turn of `deg` degrees about Z.
+    fn about_z(deg: f32) -> Matrix {
+        trs_matrix(&Trs {
+            rotation: [
+                0.0,
+                0.0,
+                (deg.to_radians() / 2.0).sin(),
+                (deg.to_radians() / 2.0).cos(),
+            ],
+            ..Trs::IDENTITY
+        })
+    }
+
+    /// A turn of `deg` degrees about Y.
+    fn about_y(deg: f32) -> Matrix {
+        trs_matrix(&Trs {
+            rotation: [
+                0.0,
+                (deg.to_radians() / 2.0).sin(),
+                0.0,
+                (deg.to_radians() / 2.0).cos(),
+            ],
+            ..Trs::IDENTITY
+        })
+    }
+
+    fn identity(m: &Matrix) -> bool {
+        m.iter().zip(IDENTITY).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    /// A point through a matrix, in a value `near` takes.
+    fn at(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
+        transform_point(m, v)
+    }
+
+    /// The bar of two joints as the loader's test file has it: `base` at (0, 1, 0), `tip` 1 m
+    /// along x under it, and a clip that turns the tip a quarter about Z in a second.
+    fn bar() -> Rig {
+        let mut rig = Rig {
+            rest: vec![
+                Trs {
+                    translation: [0.0, 1.0, 0.0],
+                    ..Trs::IDENTITY
+                },
+                Trs {
+                    translation: [1.0, 0.0, 0.0],
+                    ..Trs::IDENTITY
+                },
+            ],
+            parents: vec![None, Some(0)],
+            clips: vec![clip(
+                R,
+                Interpolation::Linear,
+                &[0.0, 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, Q, Q],
+            )],
+        };
+        rig.clips[0].channels[0].node = 1;
+        rig
+    }
+
+    /// How the bar's mesh is bound: `inverse_bind` brings a vertex of model space into each
+    /// joint's space, so at rest every vertex is where the file has it.
+    fn bar_skin() -> Skin {
+        Skin {
+            joints: vec![0, 1],
+            inverse_bind: vec![moved(0.0, -1.0, 0.0), moved(-1.0, -1.0, 0.0)],
+        }
+    }
+
+    /// The palette of the bar's skin, its mesh hanging under the model's root, for a pose.
+    fn bar_palette(pose: &[Matrix]) -> Vec<Matrix> {
+        palette(&IDENTITY, &bar_skin(), |j| pose[j])
+    }
+
+    /// [`palette`] under a name a local `palette` variable does not hide.
+    fn palette_of(
+        node_inverse: &Matrix,
+        skin: &Skin,
+        global: impl Fn(usize) -> Matrix,
+    ) -> Vec<Matrix> {
+        palette(node_inverse, skin, global)
+    }
+
+    /// With nothing playing the joints are at rest and the palette is the identity: the bar's
+    /// vertices stay where the file has them.
+    #[test]
+    fn the_rest_pose_gives_an_identity_palette() {
+        let rig = bar();
+        let mut sampler = Sampler::default();
+        let rest = sampler.pose(&rig, &[], 0.0);
+        let palette = bar_palette(rest);
+        assert_eq!(palette.len(), 2);
+        assert!(palette.iter().all(identity), "{palette:?}");
+        let v = [0.5, 0.1, 0.0];
+        let got = skinned(&palette, &[0, 0, 0, 0], &[1.0, 0.0, 0.0, 0.0], v);
+        assert!(near(got, v), "{got:?}");
+    }
+
+    /// A mesh node of its own: the palette is in the node's space, `inverse(node) * global *
+    /// inverse_bind`, and drawn through the node the vertices are where the joints put them,
+    /// whatever the node's transform is (glTF ignores it for a skinned mesh).
+    #[test]
+    fn an_identity_clip_gives_an_identity_palette_under_a_transformed_node() {
+        // The node: 5 m east, a quarter turn about Y. Its inverse, by hand.
+        let node = mul(&moved(5.0, 0.0, 0.0), &about_y(90.0));
+        let node_inverse = mul(&about_y(-90.0), &moved(-5.0, 0.0, 0.0));
+        assert!(identity(&mul(&node, &node_inverse)));
+        // Two joints, turned 30 degrees and set down at (1, 2, 3), the second 4 m behind the
+        // first, in its turned frame.
+        let first = mul(&moved(1.0, 2.0, 3.0), &about_z(30.0));
+        let rest = [first, mul(&first, &moved(0.0, 0.0, 4.0))];
+        // The inverse of a rigid `T * Rz`: `Rz^-1 * T^-1`.
+        let inverse = |m: &Matrix| mul(&about_z(-30.0), &moved(-m[12], -m[13], -m[14]));
+        assert!(identity(&mul(&rest[0], &inverse(&rest[0]))));
+        assert!(identity(&mul(&rest[1], &inverse(&rest[1]))));
+        // Bound at rest, under the node: a vertex of the node's space goes into the joint's.
+        let skin = Skin {
+            joints: vec![0, 1],
+            inverse_bind: vec![
+                mul(&inverse(&rest[0]), &node),
+                mul(&inverse(&rest[1]), &node),
+            ],
+        };
+        let at_rest = palette(&node_inverse, &skin, |j| rest[j]);
+        assert!(at_rest.iter().all(identity), "{at_rest:?}");
+
+        // Both joints a quarter further round: the first about its origin, the second with it.
+        let turn = about_z(90.0);
+        let turned = mul(&first, &turn);
+        let posed = [turned, mul(&turned, &moved(0.0, 0.0, 4.0))];
+        let posed_palette = palette_of(&node_inverse, &skin, |j| posed[j]);
+        // A vertex of the first joint 1 m along the node's x: in the model (5, 0, -1), which
+        // a quarter about the first joint's origin (1, 2, 3) takes to (3, 6, -1).
+        let v = [1.0, 0.0, 0.0];
+        let got = at(
+            &node,
+            skinned(&posed_palette, &[0, 0, 0, 0], &[1.0, 0.0, 0.0, 0.0], v),
+        );
+        assert!(near(got, [3.0, 6.0, -1.0]), "{got:?}");
+        // A vertex of the second joint at (3, 2, 7) in the model, 2 m along its x: a quarter
+        // about its origin (1, 2, 7) takes it to (1, 4, 7).
+        let q = [3.0, 2.0, 7.0];
+        let v = at(&node_inverse, q);
+        assert!(near(at(&node, v), q));
+        let got = at(
+            &node,
+            skinned(&posed_palette, &[1, 0, 0, 0], &[1.0, 0.0, 0.0, 0.0], v),
+        );
+        assert!(near(got, [1.0, 4.0, 7.0]), "{got:?}");
+    }
+
+    /// The clip turns the tip a quarter about Z: a vertex bound to the tip goes round the tip's
+    /// origin, one bound to the base stays, and one shared is the blend of the two. Half way
+    /// (45 degrees) the far end (2, 0, 0) of the bar is at (1 + sqrt 2, 1, 0); at the end at
+    /// (2, 2, 0).
+    #[test]
+    fn a_two_joint_chain_turned_90_degrees_moves_the_far_vertex_by_hand() {
+        let rig = bar();
+        let mut sampler = Sampler::default();
+        let plays = [Played {
+            clip: 0,
+            start_s: 0.0,
+            looped: false,
+        }];
+        let (tip, tip_w) = ([1u16, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+        let (base, base_w) = ([0u16, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+        let far = [2.0, 0.0, 0.0];
+        let r2 = std::f32::consts::SQRT_2;
+        let half = bar_palette(sampler.pose(&rig, &plays, 0.5));
+        let got = skinned(&half, &tip, &tip_w, far);
+        assert!(near(got, [1.0 + r2, 1.0, 0.0]), "half way: {got:?}");
+        let end_pose = sampler.pose(&rig, &plays, 1.0);
+        let end = bar_palette(end_pose);
+        let tip_end = end_pose[1];
+        let got = skinned(&end, &tip, &tip_w, far);
+        assert!(near(got, [2.0, 2.0, 0.0]), "the end: {got:?}");
+        // The near half hangs on the base and does not move.
+        for v in [[0.0, 0.0, 0.0], [0.5, 0.25, 0.0]] {
+            let got = skinned(&end, &base, &base_w, v);
+            assert!(near(got, v), "{v:?} -> {got:?}");
+        }
+        // A vertex on the joint itself, (1, 0, 0), shared half by half: the base keeps it at
+        // (1, 0, 0), the tip takes it to (2, 1, 0); blended (1.5, 0.5, 0).
+        let got = skinned(&end, &[0, 1, 0, 0], &[0.5, 0.5, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!(near(got, [1.5, 0.5, 0.0]), "blended: {got:?}");
+        // Past the end the last pose holds; with nothing playing the rest pose is back.
+        let held = sampler.pose(&rig, &plays, 9.0)[1];
+        assert!(near16(held, tip_end));
+        let rest = sampler.pose(&rig, &[], 9.0);
+        assert!(bar_palette(rest).iter().all(identity));
+    }
+
+    /// The weights are normalised as the renderer normalises them, and a vertex without any is
+    /// moved by the palette's joint 0 alone.
+    #[test]
+    fn weights_are_normalised_and_none_means_the_first_joint() {
+        let palette = [moved(1.0, 0.0, 0.0), moved(0.0, 2.0, 0.0)];
+        let v = [0.0, 0.0, 0.0];
+        let got = skinned(&palette, &[0, 1, 0, 0], &[2.0, 2.0, 0.0, 0.0], v);
+        assert!(near(got, [0.5, 1.0, 0.0]), "{got:?}");
+        // Though the joint it lists first is 1.
+        let got = skinned(&palette, &[1, 0, 0, 0], &[0.0; 4], v);
+        assert!(
+            near(got, [1.0, 0.0, 0.0]),
+            "joint 0 of the palette alone: {got:?}"
+        );
+        assert!(near(
+            at(&moved(1.0, 2.0, 3.0), [1.0, 1.0, 1.0]),
+            [2.0, 3.0, 4.0]
+        ));
+    }
+
+    /// `palette_into` fills `out` afresh and allocates nothing once it has its length.
+    #[test]
+    fn palette_into_reuses_its_output() {
+        let mut out = Vec::new();
+        palette_into(
+            &IDENTITY,
+            &bar_skin(),
+            |j| moved(j as f32, 0.0, 0.0),
+            &mut out,
+        );
+        let capacity = out.capacity();
+        let rest = [moved(0.0, 1.0, 0.0), moved(1.0, 1.0, 0.0)];
+        for _ in 0..10 {
+            palette_into(&IDENTITY, &bar_skin(), |j| rest[j], &mut out);
+            assert_eq!(out.len(), 2);
+        }
+        assert_eq!(out.capacity(), capacity);
+        assert!(out.iter().all(identity));
     }
 }

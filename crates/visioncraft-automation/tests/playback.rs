@@ -81,6 +81,7 @@ fn hinge() -> Animation {
         warnings: Vec::new(),
         // Its origin 50 cm above its lowest point: the window raises it by as much.
         rest_low_y: Some(-0.5),
+        ..Default::default()
     }
 }
 
@@ -171,7 +172,7 @@ fn a_clip_plays_from_its_start_and_the_pose_is_the_sampler_s() {
             {"name": "", "duration_s": 0.0, "channels": 1},
             {"name": "reload", "duration_s": 2.0, "channels": 1},
             {"name": "swing", "duration_s": 0.0, "channels": 1},
-        ], "warnings": []})
+        ], "warnings": [], "skin": null})
     );
     let rest = lid(&mut h, 0.0);
     assert_eq!(
@@ -1207,6 +1208,230 @@ fn one_pixel_png() -> Vec<u8> {
     out
 }
 
+// ---- a skinned model ----
+
+/// The bar of two joints as a host has its file: `base` (bone 0) 1 m up, `tip` (bone 1) 1 m
+/// along x under it, one clip `bend` that turns the tip a quarter about Z in a second, and a
+/// skin of the two joints (the mesh hangs half by half on both at its seam). Its origin is 1 m
+/// above its lowest point: the window lowers it to the ground.
+fn bar() -> Animation {
+    let clips = vec![Clip {
+        name: "bend".into(),
+        duration: 1.0,
+        channels: vec![Channel {
+            node: 1,
+            path: Path::Rotation,
+            interpolation: Interpolation::Linear,
+            times: vec![0.0, 1.0],
+            values: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, Q, Q],
+        }],
+    }];
+    Animation {
+        rig: Some(Rig {
+            rest: vec![
+                Trs {
+                    translation: [0.0, 1.0, 0.0],
+                    ..Trs::IDENTITY
+                },
+                Trs {
+                    translation: [1.0, 0.0, 0.0],
+                    ..Trs::IDENTITY
+                },
+            ],
+            parents: vec![None, Some(0)],
+            clips: clips.clone(),
+        }),
+        clips,
+        warnings: Vec::new(),
+        rest_low_y: Some(1.0),
+        nodes: vec![(0, "base".to_string()), (1, "tip".to_string())],
+        skin: Some(visioncraft_core::playback::SkinInfo {
+            joints: 2,
+            influences_max: 2,
+        }),
+    }
+}
+
+/// The models' animations as a host has them: the bar's (an imported object `user:uo1`).
+struct BarFiles;
+
+impl Animations for BarFiles {
+    fn animation(
+        &mut self,
+        model: &str,
+        _project: &Project,
+        _state: &visioncraft_automation::HostState,
+    ) -> Result<Animation, String> {
+        match model {
+            "user:uo1" => Ok(bar()),
+            _ => Err(format!("no model `{model}`")),
+        }
+    }
+}
+
+/// A host with the bar (`user:uo1`) placed once at the origin as `g1`.
+fn bar_host() -> Headless {
+    let mut h = Headless::new(Access::any());
+    h.session
+        .run(
+            "object.add",
+            json!({"name": "Bar", "file": "objects/bar.glb", "size_m": [2.0, 0.25, 0.01]}),
+        )
+        .unwrap();
+    h.session
+        .run(
+            "planting.add_single",
+            json!({"name": "Bar", "asset": "user:uo1", "position": [0, 0, 0]}),
+        )
+        .unwrap();
+    h.animations = Some(Box::new(BarFiles));
+    h
+}
+
+/// A matrix of `query.part_pose`'s answer: the part called `name` of the first plant.
+fn named_part(r: &Value, name: &str) -> Matrix {
+    let plant = &r["plants"][0];
+    let names = plant["names"].as_array().expect("names");
+    let i = names
+        .iter()
+        .position(|n| n == name)
+        .unwrap_or_else(|| panic!("{name}: {names:?}"));
+    let m: Vec<f32> = serde_json::from_value(plant["parts"][i].clone()).unwrap();
+    std::array::from_fn(|k| m[k])
+}
+
+fn at(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|r| m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r])
+}
+
+/// A model with a skin plays its clips like any other, its clips tell of the skin, and
+/// `query.part_pose` finds its joints by name: the far joint turned a quarter at the end of the
+/// clip, in model space and in the world, which puts the bar's far end 1 m above the ground.
+#[test]
+fn a_skinned_model_plays_its_clip_and_its_joints_are_posed_by_name() {
+    let mut h = bar_host();
+    assert_eq!(
+        run(&mut h, "query.clips", json!({"model": "user:uo1"})).unwrap(),
+        json!({
+            "clips": [{"name": "bend", "duration_s": 1.0, "channels": 1}],
+            "warnings": [],
+            "skin": {"joints": 2, "influences_max": 2},
+        })
+    );
+    let pose = |h: &mut Headless, t: f64, space: &str| {
+        run(
+            h,
+            "query.part_pose",
+            json!({"object": "g1#0", "t": t, "space": space}),
+        )
+        .unwrap()
+    };
+    // At rest, in model space: the base 1 m up, the tip 1 m along x under it; both by name.
+    let r = pose(&mut h, 0.0, "model");
+    assert_eq!(r["plants"][0]["names"], json!(["base", "tip"]));
+    assert_eq!(r["plants"][0]["posed"], json!(false));
+    let base_rest = named_part(&r, "base");
+    assert!(
+        (base_rest[13] - 1.0).abs() < 1e-6 && base_rest[12] == 0.0,
+        "{base_rest:?}"
+    );
+    let tip_rest = named_part(&r, "tip");
+    assert!(
+        (tip_rest[12] - 1.0).abs() < 1e-6 && (tip_rest[13] - 1.0).abs() < 1e-6,
+        "{tip_rest:?}"
+    );
+    // The hinge has no skin: `skin` is null, and its one part has its node's (empty) name.
+    let mut hinge_host = host();
+    assert_eq!(
+        run(&mut hinge_host, "query.clips", json!({"model": "user:uo1"})).unwrap()["skin"],
+        json!(null)
+    );
+    assert_eq!(
+        run(
+            &mut hinge_host,
+            "query.part_pose",
+            json!({"object": "g1#0", "space": "model"})
+        )
+        .unwrap()["plants"][0]["names"],
+        json!([""])
+    );
+    // The clip from 2 s: before it the rest pose; at 3 s the tip has turned a quarter.
+    run(
+        &mut h,
+        "model.play_clip",
+        json!({"object": "g1", "clip": "bend", "start_s": 2.0}),
+    )
+    .unwrap();
+    assert_eq!(named_part(&pose(&mut h, 1.0, "model"), "tip"), tip_rest);
+    let r = pose(&mut h, 3.0, "model");
+    let tip = named_part(&r, "tip");
+    let m = |t: [f32; 3], r: [f32; 4]| {
+        keyframes::trs_matrix(&Trs {
+            translation: t,
+            rotation: r,
+            ..Trs::IDENTITY
+        })
+    };
+    let want = keyframes::mul(
+        &m([0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        &keyframes::mul(
+            &m([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+            &m([0.0; 3], [0.0, 0.0, Q, Q]),
+        ),
+    );
+    assert!(near(tip, want), "{tip:?} vs {want:?}");
+    assert_eq!(named_part(&r, "base"), base_rest, "the base does not move");
+    assert_eq!(
+        (
+            r["plants"][0]["posed"].clone(),
+            r["plants"][0]["clips"].clone()
+        ),
+        (json!(true), json!(["bend"]))
+    );
+    // In the world: the placement (the bar lowered to the ground) times the model's matrix.
+    let r = pose(&mut h, 3.0, "world");
+    let placement = matrix(&r["plants"][0]["placement"]);
+    assert!(
+        (placement[13] + 1.0).abs() < 1e-6,
+        "lowered by its lowest point: {placement:?}"
+    );
+    let tip_world = named_part(&r, "tip");
+    assert!(
+        near(tip_world, keyframes::mul(&placement, &want)),
+        "{tip_world:?}"
+    );
+    // The bar's far end follows the joint: through the skin (the tip's palette is its global
+    // times its inverse bind, in model space, where the base stands 1 m up) the far corner
+    // (2, 0, 0) of the bar ends up at (1, 2, 0), pointing up from the seam; the placement lowers
+    // it 1 m, to 1 m above the ground in the world.
+    let bind = [
+        m([0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+        m([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+    ];
+    let palette = [
+        keyframes::mul(&base_rest, &bind[0]),
+        keyframes::mul(&want, &bind[1]),
+    ];
+    let far = keyframes::skinned(
+        &palette,
+        &[1, 0, 0, 0],
+        &[1.0, 0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+    );
+    assert!(
+        (far[0] - 1.0).abs() < 1e-4 && (far[1] - 2.0).abs() < 1e-4 && far[2].abs() < 1e-4,
+        "in model space: {far:?}"
+    );
+    let far = at(&placement, far);
+    assert!(
+        (far[0] - 1.0).abs() < 1e-4 && (far[1] - 1.0).abs() < 1e-4 && far[2].abs() < 1e-4,
+        "{far:?}"
+    );
+    // Stopped: the rest pose, whatever the time.
+    run(&mut h, "model.stop_clip", json!({"object": "g1"})).unwrap();
+    assert_eq!(named_part(&pose(&mut h, 3.0, "model"), "tip"), tip_rest);
+}
+
 /// A temp dir of this test's own.
 fn dir(name: &str) -> PathBuf {
     // Tests may run side by side in another job: a folder of this process's own.
@@ -1452,7 +1677,7 @@ fn the_docs_list_the_commands() {
         (
             "query.part_pose",
             vec!["object", "t", "space"],
-            "{object, t, space, plants: [{plant, asset, placement, posed, clips, parts: [[16 numbers, column-major], ...]}]}",
+            "{object, t, space, plants: [{plant, asset, placement, posed, clips, parts: [[16 numbers, column-major], ...], names: [string]}]}",
         ),
         (
             "effect.flash",
