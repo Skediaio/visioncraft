@@ -18,10 +18,15 @@ nothing here is a promise of a date.
   playing near the eye and the camera walking, a lagging middle cascade is redrawn instead of the
   far one, and planar reflections keep the middle cascades they sample fresh. At HIGH: 305 to 57
   shadow draws a frame, the far map redrawn in 0 of 120 frames instead of 108; pictures
-  identical. Next: seal mirrored views too, so water in view does not redraw every middle map.
+  identical. Mirrored views are sealed too (v0.2.2): with water in view a mover near the eye no
+  longer redraws the far map (44 of 120 frames to none).
 - **GPU skinning for GameCraft** (in v0.2.0): linear-blend skinning of glTF skins (joints and
   weights per vertex, a joint palette per instance) in every vertex stage, skinned items kept
   out of the far shadow cache.
+- **v0.2.2** (released): planar reflections seal their cascades as the camera's view does (the
+  far shadow map is no longer redrawn for a mover with water in view, and a stale shadow on the
+  sea is fixed); the AppImage finds the asset library beside the `.AppImage` file or in
+  `~/.local/share/visioncraft/assets`, and the missing-library notice says where it looked.
 - **v0.2.1** (released): mesh arenas grow by copy only up to 2 Mi vertices and then start a
   new arena beside the last; `Renderer::reserve_meshes(vertices, indices)` lets a host that knows
   its scene size make the arenas once (GameCraft's project open), and draws are grouped per arena.
