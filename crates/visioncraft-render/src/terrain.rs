@@ -35,6 +35,16 @@ pub struct TerrainDetail {
     pub fade_m: f32,
 }
 
+impl TerrainDetail {
+    /// Whether a map of the detail is there: as the app passes one until the library has
+    /// loaded its texture (`Library::layer_textures` gives nothing before), a detail without
+    /// maps holds nothing to show. It is as no detail: the arrays stay 1x1 and the shader
+    /// skips it.
+    pub fn has_maps(&self) -> bool {
+        self.base_color_map.is_some() || self.normal_map.is_some()
+    }
+}
+
 /// One terrain chunk: per vertex position, normal and the weights of up to
 /// eight layers (u8, summing to 255), indices as triangles.
 #[derive(Clone, Copy, Debug)]
@@ -280,9 +290,13 @@ impl TerrainGpu {
         let textures: [wgpu::Texture; 3] =
             std::array::from_fn(|i| array_texture(device, LAYER_SIZE, count, ARRAY_FORMATS[i]));
         // The layers' detail maps: white and flat for a layer without a detail, so a lookup
-        // there would change nothing (the shader skips it anyway). With no detail on any
-        // layer they are 1x1, so a terrain without detail costs no extra memory.
-        let detail_size = if layers.iter().any(|l| l.detail.is_some()) {
+        // there would change nothing (the shader skips it anyway). While no layer has a detail
+        // map they are 1x1, so a terrain without detail costs no extra memory: a detail whose
+        // maps are not there yet waits for them.
+        let detail_size = if layers
+            .iter()
+            .any(|l| l.detail.is_some_and(|d| d.has_maps()))
+        {
             LAYER_SIZE
         } else {
             1
@@ -349,7 +363,8 @@ impl TerrainGpu {
 
     /// The uniform: layer factors, the chunks' rectangle, the ground blend
     /// (`ground`: albedo when an infinite ground is set) and whether any layer
-    /// has a detail texture (`detail`: on, and the farthest fade distance).
+    /// has a detail map (`detail`: on, and the farthest fade distance); a detail
+    /// without maps is none.
     pub fn write(&self, queue: &wgpu::Queue, ground: Option<[f32; 3]>) {
         let mut b = Bytes::default();
         for i in 0..MAX_LAYERS {
@@ -379,6 +394,7 @@ impl TerrainGpu {
             .layers
             .iter()
             .filter_map(|l| l.detail)
+            .filter(|d| d.has_maps())
             .fold((0.0f32, 0.0f32), |(_, far), d| {
                 (1.0, far.max(d.fade_m.max(0.1)))
             });
