@@ -1,13 +1,17 @@
 [package]
-name = "release-notes"
+name = "release"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Release tool: the notes of a release from its Conventional Commits and the git tags the workspace pins."
+description = "The release tool, run as `cargo xtask`: the notes of a release and its AppImage."
 
 [lints]
 workspace = true
 
-# No dependencies: git walks the history, and the notes are plain text.
+# Both are in the workspace's lock already: `png` encodes the icon of the AppImage, `serde_json`
+# reads what `cargo metadata` says about the target folder. The notes are plain text, and git
+# walks the history.
 [dependencies]
+png = "0.17"
+serde_json = "1"
