@@ -2309,6 +2309,8 @@ pub struct Renderer {
     /// Cascades whose map shows an earlier sun than `sun` (`set_sun` moved it, a picture asks for
     /// a fresh one): still sampled with their own matrix until `cascade_refresh` redraws them.
     cascade_stale: [bool; shadow::MAX_CASCADES],
+    /// The cascades the frame rendered last drew (`shadow_cascades_drawn`, for measurements).
+    cascades_drawn: [bool; shadow::MAX_CASCADES],
     /// Where the moved items the cached far cascade was spared for can shade (`stale_moved`):
     /// their own boxes and the boxes of the shadows they throw (`shadow_reach`), each the
     /// union since the far map's last draw. Each frame's views test it (`far_dirty_sampled`),
@@ -2735,6 +2737,7 @@ impl Renderer {
             far_cache: None,
             cascade_rendered: [None; shadow::MAX_CASCADES],
             cascade_stale: [false; shadow::MAX_CASCADES],
+            cascades_drawn: [false; shadow::MAX_CASCADES],
             far_dirty: None,
             #[cfg(test)]
             far_draws: 0,
@@ -5486,6 +5489,14 @@ impl Renderer {
         self.sun_moving = false;
     }
 
+    /// The shadow cascades the frame rendered last drew (`render`): the near one every frame,
+    /// a middle one on its alternate frame or when a moved item's shadow reached it, also
+    /// through a gap (`stale_moved`), the cached far one when the eye left its margin or a
+    /// shadow reached it. False past the quality's cascade count.
+    pub fn shadow_cascades_drawn(&self) -> [bool; shadow::MAX_CASCADES] {
+        self.cascades_drawn
+    }
+
     /// Records every pass of a frame; returns the output view. Submit the
     /// encoder before the next `render` (GPU timings read back the previous
     /// frame's queries then).
@@ -5606,6 +5617,7 @@ impl Renderer {
                 self.far_draws += 1;
             }
         }
+        self.cascades_drawn = refresh;
         // The snow cover map: straight down over a square round the eye, in whole texels. The
         // sea reads it too, as the height of the bed and the beach under the water.
         self.snow_cover = (self.snow > 0.0
