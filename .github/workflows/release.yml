@@ -8,6 +8,9 @@ name: release
 #
 # The build jobs restore no cache: release binaries are built from scratch, never from a
 # cache the default branch wrote. The gate (ci.yml) and the notes job keep theirs.
+#
+# `build-desktop` also packs the AppImage of the two binaries (`cargo xtask appimage`);
+# `checksums` and `publish` take it in with the archives.
 
 on:
   push:
@@ -97,8 +100,10 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
+      # desktop-file-utils: the packer of the AppImage (appimagetool) runs desktop-file-validate,
+      # which the runner image does not always have.
       - name: Native system libraries (eframe, rfd, wgpu)
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgtk-3-dev libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgtk-3-dev libudev-dev desktop-file-utils
       - name: Build
         run: cargo build --release --locked -p visioncraft-cli -p visioncraft --target x86_64-unknown-linux-gnu
       - name: Package
@@ -109,10 +114,19 @@ jobs:
           mkdir -p "stage/$name" dist
           cp target/x86_64-unknown-linux-gnu/release/visioncraft target/x86_64-unknown-linux-gnu/release/visioncraft-cli LICENSE README.md ATTRIBUTION.md "stage/$name/"
           tar -C stage -czf "dist/$name.tar.gz" "$name"
+      # One file with the window and the CLI (docs/releasing.md, The AppImage), packed by the release
+      # tool (tools/release) from the binaries just built: it builds the AppDir, downloads the
+      # pinned appimagetool and runtime, checks their sha256 and runs the tool. A rehearsal of a
+      # commit without a tag names the file as the release will: the tag is `v` and the version.
+      - name: The AppImage
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: cargo xtask appimage --tag "${TAG:-v$VERSION}" --target x86_64-unknown-linux-gnu --out dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: package-desktop
-          path: dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   build-web:
@@ -183,7 +197,7 @@ jobs:
       - name: SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.AppImage > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -211,7 +225,7 @@ jobs:
           REF: ${{ needs.verify.outputs.tag || needs.verify.outputs.commit }}
         run: |
           mkdir dist
-          cargo run --quiet --locked -p release-notes -- "$REF" > dist/RELEASE_NOTES.md
+          cargo xtask notes "$REF" > dist/RELEASE_NOTES.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: notes
@@ -241,4 +255,4 @@ jobs:
         run: |
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
-          gh release create "$TAG" --verify-tag --title="$TITLE" --notes-file dist/RELEASE_NOTES.md "${flags[@]}" dist/*.tar.gz dist/SHA256SUMS
+          gh release create "$TAG" --verify-tag --title="$TITLE" --notes-file dist/RELEASE_NOTES.md "${flags[@]}" dist/*.tar.gz dist/*.AppImage dist/SHA256SUMS
