@@ -2287,6 +2287,8 @@ pub struct Renderer {
     ev100: f32,
     /// The physical sky's light per unit of the sun's (`set_sky_scale`).
     sky_scale: f32,
+    /// The night sky's floor as a share of `sky::NIGHT` (`set_ambient_floor`).
+    ambient_floor: f32,
     shadow_distance: f32,
     /// Multiplies every level-of-detail distance (with the quality's percentage).
     view_distance: f32,
@@ -2725,6 +2727,7 @@ impl Renderer {
             sky,
             ev100: 15.0,
             sky_scale: 1.0,
+            ambient_floor: 1.0,
             shadow_distance: 80.0,
             view_distance: 1.0,
             impostor_reach: 1.0,
@@ -3000,6 +3003,20 @@ impl Renderer {
 
     pub fn set_exposure(&mut self, ev100: f32) {
         self.ev100 = ev100;
+    }
+
+    /// How much of the night sky's floor (`sky::NIGHT`: 0.057 lux on open ground, a quarter of
+    /// a full moon) is added day and night: 1 (the default) the look as before, 0 none, so
+    /// that a moonless night without lights is black and only the stars, the moon and real
+    /// lights show. It is the one floor the renderer puts under a dark scene; everything else
+    /// that could lift a black picture (the tone map's toe, bloom, the haze) passes black
+    /// unchanged (`docs/decisions.md`).
+    pub fn set_ambient_floor(&mut self, floor: f32) {
+        let floor = floor.max(0.0);
+        if floor != self.ambient_floor {
+            self.ambient_floor = floor;
+            self.update_ambient(false);
+        }
     }
 
     /// How far plants and objects keep their detail and stay drawn, as a
@@ -7908,7 +7925,11 @@ impl Renderer {
             b.floats(&p.extend(0.0).to_array());
         }
         b.floats(&self.sky.zenith.extend(self.sky.day).to_array());
-        b.floats(&(sky::NIGHT / 1000.0).extend(1000.0 * exposure).to_array());
+        b.floats(
+            &(sky::NIGHT * self.ambient_floor / 1000.0)
+                .extend(1000.0 * exposure)
+                .to_array(),
+        );
         let (mesh, face) = self
             .highlight
             .map_or((u32::MAX, u32::MAX), |(m, f)| (m.0, f));
