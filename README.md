@@ -61,9 +61,12 @@ Native:
 cargo run -p visioncraft --release -- --assets assets
 ```
 
-`--assets <dir>` points at the asset library; without it the app looks for `./assets`, then for
-`assets` beside the executable. Without a library it starts, with objects and library materials
-unavailable.
+`--assets <dir>` points at the asset library (`VISIONCRAFT_ASSETS` names a folder too). Without
+it the app takes the first of these folders that has a `catalog.json`: `./assets`; for an
+AppImage, `assets` beside the `.AppImage` file; `assets` beside the executable; and
+`$XDG_DATA_HOME/visioncraft/assets` (`~/.local/share/visioncraft/assets` when `XDG_DATA_HOME` is
+not set). Without a library it starts, with objects and library materials unavailable, and its
+notice lists the folders it looked in.
 
 Web, with [Trunk](https://trunkrs.dev) and the `wasm32-unknown-unknown` target
 (`rustup target add wasm32-unknown-unknown`):
