@@ -130,8 +130,11 @@ and run instead:
 ./visioncraft-v0.1.1-x86_64.AppImage --appimage-extract-and-run
 ```
 
-Without the asset library the window starts, with objects and library materials unavailable
-(see below): point it at one with `--assets <dir>`, or run it from a folder that has `assets/`.
+Without the asset library the window starts, with objects and library materials unavailable,
+and its notice lists the folders it looked in (the order is under *The asset library* below).
+Two easy setups: put `assets/` beside the `.AppImage` file, or at
+`~/.local/share/visioncraft/assets`. Otherwise point the window at one with `--assets <dir>`,
+set `VISIONCRAFT_ASSETS`, or run it from a folder that has `assets/`.
 In an X11 session the window needs xkbcommon's X11 library (`libxkbcommon-x11-0` on Debian and
 Ubuntu, `libxkbcommon-x11` on Fedora), which KDE and most X11 desktops install; in a Wayland
 session it does not.
@@ -170,9 +173,21 @@ changes" with its subject as is, so a feature that should be listed needs a `fea
 
 `assets/` is far too large to ship (about 890 MB built) and is rebuilt from its CC0 and CC-BY
 sources anyway: build it from a source checkout with `tools/visioncraft-assets` (see "Assets" in
-the README). The desktop application takes the directory with `--assets <dir>`; the AppImage
-passes the option on, to the window and to the CLI behind `--cli`; the web build loads it from
-`assets/` beside the page.
+the README). The desktop application takes the directory with `--assets <dir>`, or the folder in
+`VISIONCRAFT_ASSETS`. Without either, the window takes the first of these folders that has a
+`catalog.json`:
+
+1. `./assets`, the working directory;
+2. for an AppImage, `assets` beside the `.AppImage` file (its runtime sets `APPIMAGE`; inside
+   the mount the executable is in a read-only squashfs, so nothing goes beside it);
+3. `assets` beside the executable;
+4. on Linux, `$XDG_DATA_HOME/visioncraft/assets`, or `~/.local/share/visioncraft/assets` when
+   `XDG_DATA_HOME` is not set.
+
+When none has one the window runs without the library, and its notice lists the folders it
+looked in. The AppImage passes `--assets` on, to the window and to the CLI behind `--cli`; the
+CLI looks for the folder with `--assets <dir>`, `VISIONCRAFT_ASSETS` and `./assets` only. The
+web build loads it from `assets/` beside the page.
 
 ## Pinning a release from another project
 
