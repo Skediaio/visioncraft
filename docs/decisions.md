@@ -3,6 +3,68 @@
 What was decided for VisionCraft, why, what was rejected instead, and when to look at it again.
 One dated section per decision, newest first.
 
+## A real night is the host's to set: the ambient floor, the moon with its phase, and a star field it turns
+
+*Decided 30 November 2026 (v21), for GameCraft (Salvo).*
+
+**What.** Three renderer settings, all opt-in; the defaults change no pixel.
+
+- `Renderer::set_ambient_floor(k)` scales the night sky's floor (`sky::NIGHT`, 0.018 cd/m2,
+  0.057 lux on open ground: a quarter of a full moon). 1 is the look as before, 0 none: a
+  moonless night without lights is black but for the stars. It is the one floor the renderer
+  has; the audit of this lane found nothing else that lifts a black picture (the tone map's
+  toe, bloom, the dither, the haze and the mist all pass black through unchanged).
+- `Renderer::set_moon(Some(Moon { direction, illuminated, waxing, illuminance_lux }))`: a disc
+  of 0.52 degrees with its phase, the lit side towards the sun; a directional light that casts
+  the shadows while the sun is down; and the sky's source once it outshines the sun's twilight.
+  `sky::moon_illuminance` gives the illuminance of the lit fraction.
+- `Renderer::set_stars(brightness, rotation)` scales the star field and turns it with a
+  quaternion: the sidereal time about the celestial pole.
+
+**Why.** The renderer has one directional light and one set of shadow cascades, and it stays
+so: the moon takes them over as the *brighter of the sun and the moon above the horizon*. The
+sun's light below the horizon is nothing, so the moon takes over at sunset, when its 0.27 lux
+against 400 lux of twilight sky cannot be seen; by day the moon's light is under a millionth
+of the sun's. What it costs: between sunset and the sky's hand-over (the sun about nine
+degrees down) the moon's direct light is not drawn while its disc is: at eight degrees down
+that is 0.27 lux against the sky's 0.4, less before; a shadow of the moon is then not shown
+for about a minute of an evening. A second full light term in every shader (scene, grass,
+water, glass, sea, clouds, haze) was judged not worth its cost for that minute.
+
+The sky is the sun's twilight until the moon's light on the ground exceeds it
+(`sky::TWILIGHT_LUX` times `sky::twilight`), then the moonlit sky: the daylight sky scaled to
+the moon's illuminance outside the atmosphere, as `set_sky_scale` always made it for a moon in
+the sun's place. It changes in one frame, not blended: at the change the twilight sky is as
+dim as the moonlit one (the app's own moon switched the same way).
+
+The moon's disc shows the illuminance it is given over the lit share of its area, so the disc
+and the light it casts agree; a quarter moon's surface is then a sixth as bright as a real
+one's, which no exposure shows. The disc's coverage is computed per pixel (the overlap of two
+discs), so the moon keeps its light at render sizes where it is smaller than a pixel. With
+bloom on, the lit half veils the dark half in grey: a property of a bloom without threshold,
+left as it is.
+
+The stars light nothing, as before. Their 0.0003 lux in all is under what any exposure that
+shows a lamp or the moon can show, and at the exposures that would show it (below EV -5) it
+would turn the requested pitch-black night into a flat grey veil; a host that wants ground
+under starlight raises the floor to 0.005.
+
+Exposure stays fixed in the renderer (`set_exposure`); a host owns it. Measured on llvmpipe at
+480x270: a moonless night with the floor at 0 is black at EV 1, stars and nothing else at
+EV -3; a quarter moon lights the ground to 7/255 at EV -4, a full moon to 77/255 at EV -4 and
+54/255 at EV -3 (a lamp's pool is overexposed there); under a full moon the shadows keep the
+sky's light, a tenth of the moon's, which the tone map shows as near half the brightness.
+
+**Rejected.** A second directional light with its own term in every shader. An adaptive
+exposure in the renderer (the app meters for its own pictures). Starlight as ambient light.
+Blending the twilight and the moonlit sky. Changing the default floor: the app's automatic
+exposure meters it (`studio.rs` `NIGHT_SKY_LUX`), and its look is kept.
+
+**Revisit when** a time-lapse in GameCraft shows the step where the sky changes hands, or its
+nights need the moon's shadows during twilight; then the second light term or a blend of the
+two skies is the work. If the grey veil of bloom on the moon's dark side is wanted gone, the
+bloom chain needs a threshold.
+
 ## Mesh arenas grow by copy only while they are small, and a host can reserve their room
 
 *Decided 30 November 2026 (v16).*
