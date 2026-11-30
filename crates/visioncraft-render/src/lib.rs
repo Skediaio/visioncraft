@@ -3702,11 +3702,12 @@ impl Renderer {
     /// `add_terrain_chunk`). When the last arena's free room is short of either, arenas start
     /// for the request, sized to it (each at the device's largest buffer: a larger request is
     /// split evenly over as many as it needs, 65 536 at the very most), and nothing is copied:
-    /// the meshes to come find room, so no growth copies what is already there. A request the free room covers starts
-    /// none, so a second call counts the room the first one made: a host that knows its scene's
-    /// size (GameCraft's project open) calls it once, before the uploads; VisionCraft's own
-    /// scenes need not. Room nobody takes stays allocated: an over-estimate costs its whole
-    /// difference, and what the uploads need past it grows as usual.
+    /// the meshes to come find room, so no growth copies what is already there. A request the
+    /// free room covers starts none, so a second call counts the room the first one made: a
+    /// host that knows its scene's size (GameCraft's project open) calls it once, before the
+    /// uploads; VisionCraft's own scenes need not. Room nobody takes stays allocated: an
+    /// over-estimate costs its whole difference, and what the uploads need past it grows as
+    /// usual.
     pub fn reserve_meshes(&mut self, vertices: u64, indices: u64) {
         let max_buffer = self.device.limits().max_buffer_size;
         let caps = [
@@ -15758,7 +15759,8 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         let (copied, past) = (after.0 - before.0, after.1 - before.1);
         let (arenas, bytes) = arena_state(&r);
         eprintln!(
-            "arenas {arenas:?} ({bytes} bytes), {copied} bytes copied, {past} of it by growths past the limit; the device's largest buffer {}",
+            "arenas {arenas:?} ({bytes} bytes), {copied} bytes copied, {past} of it by growths \
+             past the limit; the device's largest buffer {}",
             device.limits().max_buffer_size
         );
         let picture = settled(&mut r, &device, &queue, "limit-plain");
@@ -15769,7 +15771,8 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         let (draws, calls, triangles) = pass_of(&stats, "forward");
         let (_, reserved_calls, reserved_triangles) = pass_of(&reserved.stats(), "forward");
         eprintln!(
-            "forward: {draws} draws in {calls} calls, {triangles} triangles (reserved: {reserved_calls} calls); {binds} arena binds in a frame for {} arenas",
+            "forward: {draws} draws in {calls} calls, {triangles} triangles \
+             (reserved: {reserved_calls} calls); {binds} arena binds in a frame for {} arenas",
             arenas.len()
         );
         // No growth by copy ends past the limit, and as each copies buffers smaller than what
@@ -16026,7 +16029,9 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
                     let (_, secs, copied, past, arenas, bytes) =
                         upload_bench(&device, &queue, meshes, *reserve);
                     eprintln!(
-                        "bench {name} {variant} round {round}: upload {secs:.3} s, {copied} bytes copied ({past} past the limit), arenas {arenas:?}, {bytes} bytes"
+                        "bench {name} {variant} round {round}: upload {secs:.3} s, \
+                         {copied} bytes copied ({past} past the limit), arenas {arenas:?}, \
+                         {bytes} bytes"
                     );
                     times[k].push(secs);
                 }
