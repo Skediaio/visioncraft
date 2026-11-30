@@ -59,9 +59,10 @@
 //! matrix, as bits. An item's bounds are the union of its joints' bind-space boxes moved by the
 //! palette, so culling and the shadow maps follow a pose: a palette change is a move
 //! (`stale_moved`), making stale once a frame the maps the old or new shadow can be sampled in.
-//! Skinned items never cast into the cached far cascade (`docs/decisions.md`): with the default
-//! camera and shadow distance they cast up to 24 m from the eye at HIGH and ULTRA (four
-//! cascades) and up to 21 m at MEDIUM and LOW (two).
+//! Skinned items never cast into the cached far cascade and are in no snow cover map
+//! (`docs/decisions.md`): with the default camera and shadow distance they cast up to 24 m from
+//! the eye at HIGH and ULTRA (four cascades) and up to 21 m at MEDIUM and LOW (two), and the
+//! ground under them is snowed as if nothing stood there.
 //!
 //! MSAA: only the pre-pass and forward pass are multisampled. AO, contact
 //! shadows, water depth and the overlay's depth test use sample 0 of each
@@ -6402,12 +6403,19 @@ impl Renderer {
             if matches!(kind, Pass::Shadow { cascade, .. } if cascade < item.shadow_from as usize) {
                 continue;
             }
-            // A skinned item is never in the cached far cascade (`docs/decisions.md`: its palette
-            // moves every frame, and that map is kept), and draws nothing while the palette pool
-            // has no room for it.
+            // A skinned item is never in the cached far cascade nor in the snow cover map
+            // (`docs/decisions.md`: its palette moves every frame, and both maps are kept), and
+            // draws nothing while the palette pool has no room for it.
             let skinned = item.palette.is_some();
             if skinned
                 && (matches!(kind, Pass::Shadow { far: true, .. })
+                    || matches!(
+                        kind,
+                        Pass::Shadow {
+                            cascade: usize::MAX,
+                            ..
+                        }
+                    )
                     || item.palette.as_ref().is_none_or(|p| p.block.count == 0))
             {
                 continue;
@@ -7258,10 +7266,11 @@ impl Renderer {
     ///   the camera turns;
     /// * the snow cover map (`snow_drawn`) when the item lies over its square, before or after.
     ///
-    /// A skinned item (a posed character) is never in the cached far cascade (`plan_items`;
-    /// `docs/decisions.md`), so it marks neither that map nor `far_dirty`: its palette may
-    /// change every frame, and a shadow a few texels wide a hundred metres off is not worth
-    /// the far map's.
+    /// A skinned item (a posed character) is in neither the cached far cascade nor the snow
+    /// cover map (`plan_items`; `docs/decisions.md`), so it marks neither of them nor
+    /// `far_dirty`: its palette may change every frame, and a shadow a few texels wide a
+    /// hundred metres off, or the dry patch of ground a metre or two under it, is not worth
+    /// having either map drawn again on every animated frame.
     ///
     /// A map nothing of the frame can show a difference in keeps its cache: a model whose clip
     /// plays near the eye leaves the cached far cascade alone, where every map used to be thrown
@@ -7308,7 +7317,7 @@ impl Renderer {
                     self.cascade_stale[c] = true;
                 }
             }
-            if self.snow_drawn.is_some_and(|m| !outside(m, was, false)) {
+            if !skinned && self.snow_drawn.is_some_and(|m| !outside(m, was, false)) {
                 self.snow_drawn = None;
             }
         }
