@@ -1692,8 +1692,6 @@ struct SampledPipelines {
     transparent: [wgpu::RenderPipeline; 2],
     /// Glass: [transmission (multiplied), reflection (added)] by double-sided.
     glass: [[wgpu::RenderPipeline; 2]; 2],
-    /// The same four for skinned items (`Pipe::Skinned`).
-    skin: SkinPipelines,
     /// The endless ground near the sky volume and away from it (`ground_pipeline`).
     ground: [wgpu::RenderPipeline; 2],
     terrain: wgpu::RenderPipeline,
@@ -1708,26 +1706,25 @@ struct SampledPipelines {
     sea: sea::SeaPipelines,
 }
 
-/// The pipelines that depend on the MSAA sample count, for skinned items: the twins of the
-/// mesh pipelines by `Material::variant` and double-sidedness (`SampledPipelines`), with the
-/// skinned vertex stages.
-#[derive(Clone)]
-struct SkinPipelines {
+/// The skinned twins of the mesh pipelines (`Pipe::Skinned`, scene.wgsl `vs_*_skinned`): the
+/// depth pre-pass and the forward pass by `Material::variant`, the blended pass by
+/// double-sidedness (a skinned item of glass draws with it too: there are no skinned glass
+/// twins), the shadow pass by category and the planar reflection by variant. Made on the first
+/// `Renderer::add_skinned_item` and made again on a quality change while the renderer has
+/// skinned items (`set_quality`), so a scene without any never compiles them.
+struct SkinnedPipelines {
     depth: [wgpu::RenderPipeline; 4],
     forward: [wgpu::RenderPipeline; 4],
     transparent: [wgpu::RenderPipeline; 2],
-    glass: [[wgpu::RenderPipeline; 2]; 2],
+    shadow: [wgpu::RenderPipeline; 4],
+    reflect: [wgpu::RenderPipeline; 4],
 }
 
 struct Pipelines {
     /// Opaque, cutout, glass (stippled).
     shadow: [wgpu::RenderPipeline; 4],
-    /// The shadow pipelines of skinned items.
-    skin_shadow: [wgpu::RenderPipeline; 4],
     /// The mirrored scene, by `Material::variant`, then its ground and sky.
     reflect: [wgpu::RenderPipeline; 4],
-    /// The mirrored scene's skinned meshes.
-    skin_reflect: [wgpu::RenderPipeline; 4],
     reflect_ground: wgpu::RenderPipeline,
     reflect_terrain: wgpu::RenderPipeline,
     reflect_impostor: wgpu::RenderPipeline,
@@ -1965,6 +1962,9 @@ pub struct Renderer {
     modules: Vec<wgpu::ShaderModule>,
     pipelines: Pipelines,
     sampled: SampledPipelines,
+    /// The skinned twins (`Pipe::Skinned`), from the first `add_skinned_item` on; made again by
+    /// `set_quality` when there are any. `None`: no skinned item yet.
+    skin_pipelines: Option<SkinnedPipelines>,
     /// The pipelines of the other shading made before (`set_quality`): by fast shading, its
     /// modules and pipelines; by fast shading and samples, the sampled ones. A quality change
     /// back and forth (Auto, the menu) takes them instead of compiling every pipeline again.
@@ -2486,6 +2486,7 @@ impl Renderer {
             modules: scene_modules,
             pipelines,
             sampled,
+            skin_pipelines: None,
             other_pipelines: Vec::new(),
             other_sampled: Vec::new(),
             pipeline_builds: 1,
@@ -2708,6 +2709,7 @@ impl Renderer {
             self.other_pipelines.push((fast, old_m, old_p));
         }
         if quality.fast_shading != fast || quality.samples() != samples {
+            let samples_new = quality.samples();
             let i = self
                 .other_sampled
                 .iter()
@@ -2724,6 +2726,18 @@ impl Renderer {
             };
             let old = std::mem::replace(&mut self.sampled, sampled);
             self.other_sampled.push((fast, samples, old));
+            // The skinned twins share the scene module and the sample count: made again, only
+            // when there are skinned items (nothing kept for a change back: few scenes have
+            // any, and a change of shading is rare).
+            if self.skin_pipelines.is_some() {
+                self.skin_pipelines = Some(SkinnedPipelines::new(
+                    &self.device,
+                    &self.layouts,
+                    &self.modules,
+                    samples_new,
+                    self.coverage,
+                ));
+            }
         }
         self.quality = quality;
         if !filter_only {
@@ -4405,6 +4419,7 @@ impl Renderer {
             .and_then(|m| m.skin.as_ref())
             .map(|s| s.joints)
             .ok_or_else(|| "not a skinned mesh: it has no `Mesh::skin`".to_string())?;
+        self.ensure_skin_pipelines();
         let id = self.add_item(mesh, material, instances);
         let Some(mut item) = self.items.get_mut(id.0 as usize).and_then(Option::take) else {
             return Err("unknown or removed item".into());
@@ -4420,6 +4435,20 @@ impl Renderer {
         self.write_palettes(id);
         self.write_instances(id);
         Ok(id)
+    }
+
+    /// The skinned pipelines (`SkinnedPipelines`), made now when the renderer has none: they
+    /// come with the first skinned item, so a scene without any never compiles them.
+    fn ensure_skin_pipelines(&mut self) {
+        if self.skin_pipelines.is_none() {
+            self.skin_pipelines = Some(SkinnedPipelines::new(
+                &self.device,
+                &self.layouts,
+                &self.modules,
+                self.quality.samples(),
+                self.coverage,
+            ));
+        }
     }
 
     /// Instance `index`'s joint palette (instances numbered as [`Self::set_instance`] counts
@@ -6705,8 +6734,10 @@ impl Renderer {
         out
     }
 
-    fn pipe(&self, pipe: Pipe) -> &wgpu::RenderPipeline {
-        match pipe {
+    /// The pipeline of a planned draw; `None` for a skinned one when the renderer has no skinned
+    /// pipelines (there is no skinned item, so a plan that asks for one is out of date).
+    fn pipe(&self, pipe: Pipe) -> Option<&wgpu::RenderPipeline> {
+        Some(match pipe {
             Pipe::Shadow(c) => &self.pipelines.shadow[c],
             Pipe::Depth(v) => &self.sampled.depth[v],
             Pipe::DepthFade(ds) => &self.sampled.depth_fade[ds],
@@ -6717,13 +6748,16 @@ impl Renderer {
             Pipe::Impostor(i) => &self.sampled.impostor[i],
             Pipe::ReflectImpostor => &self.pipelines.reflect_impostor,
             Pipe::ImpostorShadow => &self.pipelines.impostor_shadow,
-            Pipe::Skinned(p) => match p {
-                SkinPipe::Shadow(c) => &self.pipelines.skin_shadow[c],
-                SkinPipe::Depth(v) => &self.sampled.skin.depth[v],
-                SkinPipe::Forward(v) => &self.sampled.skin.forward[v],
-                SkinPipe::Reflect(v) => &self.pipelines.skin_reflect[v],
-            },
-        }
+            Pipe::Skinned(p) => {
+                let skin = self.skin_pipelines.as_ref()?;
+                match p {
+                    SkinPipe::Shadow(c) => &skin.shadow[c],
+                    SkinPipe::Depth(v) => &skin.depth[v],
+                    SkinPipe::Forward(v) => &skin.forward[v],
+                    SkinPipe::Reflect(v) => &skin.reflect[v],
+                }
+            }
+        })
     }
 
     /// Packs the frame's indirect draws: per pass, the arguments of every batched mesh draw
@@ -6782,7 +6816,8 @@ impl Renderer {
     /// draws with the same bindings is one indirect call (`Calls`; their arguments are at `args`
     /// in the buffer `write_indirect` packed); without the device's `INDIRECT_FIRST_INSTANCE`
     /// each is a direct draw of the same arguments. A draw whose bind group, mesh or arena went
-    /// away since the plan is left out.
+    /// away since the plan is left out, as is one whose pipeline there is not (a skinned draw
+    /// in a renderer without skinned pipelines).
     fn record(&self, pass: &mut wgpu::RenderPass, draws: &[Draw], args: u32) {
         let mut pipe = None;
         let mut g1 = None;
@@ -6794,7 +6829,10 @@ impl Renderer {
         // Binds what `d` needs and is not bound; false when something it needs is gone.
         let mut bind = |pass: &mut wgpu::RenderPass, d: &Draw| -> bool {
             if pipe != Some(d.pipe) {
-                pass.set_pipeline(self.pipe(d.pipe));
+                let Some(pipeline) = self.pipe(d.pipe) else {
+                    return false;
+                };
+                pass.set_pipeline(pipeline);
                 pipe = Some(d.pipe);
             }
             if let Some(g) = d.g1
@@ -6952,18 +6990,15 @@ impl Renderer {
             };
             let sided = material.cpu.double_sided as usize;
             let skinned = item.palette.is_some();
-            let glass = if skinned {
-                [
-                    &self.sampled.skin.glass[0][sided],
-                    &self.sampled.skin.glass[1][sided],
-                ]
-            } else {
-                [&self.sampled.glass[0][sided], &self.sampled.glass[1][sided]]
-            };
-            let pipelines: &[&wgpu::RenderPipeline] = if material.cpu.surface == Surface::Glass {
-                &glass
-            } else if skinned {
-                &[&self.sampled.skin.transparent[sided]]
+            // Glass: transmission, then reflection. A skinned item has no glass twins: glass
+            // or not, it draws once, with the skinned transparent pipeline.
+            let pipelines: &[&wgpu::RenderPipeline] = if skinned {
+                let Some(skin) = &self.skin_pipelines else {
+                    continue;
+                };
+                &[&skin.transparent[sided]]
+            } else if material.cpu.surface == Surface::Glass {
+                &[&self.sampled.glass[0][sided], &self.sampled.glass[1][sided]]
             } else {
                 &[&self.sampled.transparent[sided]]
             };
@@ -9452,6 +9487,238 @@ fn rain_pipeline(
     )
 }
 
+/// The forward pass over meshes (`SampledPipelines::forward`), or its skinned twin
+/// (`SkinnedPipelines::forward`), by `Material::variant`: a cutout draws over the pre-pass with
+/// Equal, on exactly the samples it decided.
+fn forward_desc(variant: usize, skinned: bool, samples: u32) -> Forward<'static> {
+    let compare = if variant >= 2 {
+        wgpu::CompareFunction::Equal
+    } else {
+        wgpu::CompareFunction::LessEqual
+    };
+    Forward {
+        label: "forward",
+        fs: "fs_main",
+        variant,
+        target: HDR.into(),
+        depth: depth_state(false, compare, Default::default()),
+        samples,
+        front_cw: false,
+        skinned,
+    }
+}
+
+/// The blended pass over opaque meshes (`SampledPipelines::transparent`), and its skinned twin,
+/// by double-sidedness.
+fn transparent_desc(double_sided: usize, skinned: bool, samples: u32) -> Forward<'static> {
+    Forward {
+        label: "transparent",
+        fs: "fs_transparent",
+        variant: double_sided,
+        target: wgpu::ColorTargetState {
+            format: HDR,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        },
+        depth: depth_state(false, wgpu::CompareFunction::LessEqual, Default::default()),
+        samples,
+        front_cw: false,
+        skinned,
+    }
+}
+
+/// A glass pass (`SampledPipelines::glass`): `fs` (transmission or reflection) over `target`.
+fn glass_desc(
+    fs: &'static str,
+    double_sided: usize,
+    target: wgpu::ColorTargetState,
+    samples: u32,
+) -> Forward<'static> {
+    Forward {
+        label: "glass",
+        fs,
+        variant: double_sided,
+        target,
+        depth: depth_state(false, wgpu::CompareFunction::LessEqual, Default::default()),
+        samples,
+        front_cw: false,
+        skinned: false,
+    }
+}
+
+/// The mirrored scene's pass over meshes (`Pipelines::reflect`), or its skinned twin.
+fn reflect_desc(variant: usize, skinned: bool) -> Forward<'static> {
+    Forward {
+        label: "reflection",
+        fs: "fs_reflect",
+        variant,
+        target: HDR.into(),
+        depth: depth_state(true, wgpu::CompareFunction::Less, Default::default()),
+        samples: 1,
+        front_cw: true,
+        skinned,
+    }
+}
+
+/// The depth pre-pass of a mesh variant (`SampledPipelines::depth`), or its skinned twin
+/// (`SkinnedPipelines::depth`): the skinned stage poses the normal too, so it takes every mesh
+/// attribute and the skin stream.
+fn depth_pipeline(
+    device: &wgpu::Device,
+    l: &Layouts,
+    scene: &wgpu::ShaderModule,
+    variant: usize,
+    skinned: bool,
+    samples: u32,
+    coverage: coverage::Coverage,
+) -> wgpu::RenderPipeline {
+    let cutout = variant >= 2;
+    // The skinned pipeline's four slots (nothing in the terrain's, the skin stream in the
+    // last); the plain one's two, as ever.
+    let buffers: [Option<wgpu::VertexBufferLayout<'static>>; 4] = if skinned {
+        skinned_vertex_layouts()
+    } else {
+        let [mesh, instance] = vertex_layouts(true);
+        [mesh, instance, None, None]
+    };
+    let constants = [("SAMPLES", samples as f64)];
+    pipeline(
+        device,
+        PipelineDesc {
+            label: "depth pre-pass",
+            module: scene,
+            vs: if skinned {
+                "vs_depth_skinned"
+            } else {
+                "vs_depth"
+            },
+            fs: cutout.then_some(if samples > 1 {
+                coverage.stage("fs_depth_cutout")
+            } else {
+                "fs_depth_cutout_1x"
+            }),
+            groups: &[Some(&l.globals), Some(&l.material)][..1 + cutout as usize],
+            buffers: &buffers,
+            target: None,
+            depth: Some(depth_state(
+                true,
+                wgpu::CompareFunction::Less,
+                Default::default(),
+            )),
+            cull: cull(variant % 2 == 1),
+            samples,
+            constants: if cutout && samples > 1 {
+                &constants
+            } else {
+                &[]
+            },
+            front_cw: false,
+        },
+    )
+}
+
+/// A shadow pass over meshes (`Pipelines::shadow`: opaque, cutout with the material, glass
+/// (stippled), a shadow caster's blobs), or a skinned twin (`SkinnedPipelines::shadow`).
+fn shadow_pipeline(
+    device: &wgpu::Device,
+    l: &Layouts,
+    scene: &wgpu::ShaderModule,
+    fs: Option<&str>,
+    material: bool,
+    skinned: bool,
+) -> wgpu::RenderPipeline {
+    // The skinned pipeline's four slots (nothing in the terrain's, the skin stream in the
+    // last); the plain one's two, as ever.
+    let buffers: [Option<wgpu::VertexBufferLayout<'static>>; 4] = if skinned {
+        skinned_vertex_layouts()
+    } else {
+        let [mesh, instance] = vertex_layouts(true);
+        [mesh, instance, None, None]
+    };
+    pipeline(
+        device,
+        PipelineDesc {
+            label: "shadow",
+            module: scene,
+            vs: if skinned {
+                "vs_shadow_skinned"
+            } else {
+                "vs_shadow"
+            },
+            fs,
+            groups: &[
+                Some(&l.globals),
+                material.then_some(&l.material),
+                Some(&l.cascade),
+            ],
+            buffers: &buffers,
+            target: None,
+            // Slope-scaled bias against acne on surfaces at grazing
+            // sun angles; the normal offset in scene.wgsl does the rest.
+            depth: Some(depth_state(
+                true,
+                wgpu::CompareFunction::Less,
+                wgpu::DepthBiasState {
+                    constant: 1,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            )),
+            // Both sides: CAD shells are not always closed.
+            cull: None,
+            samples: 1,
+            constants: &[],
+            front_cw: false,
+        },
+    )
+}
+
+impl SkinnedPipelines {
+    fn new(
+        device: &wgpu::Device,
+        l: &Layouts,
+        modules: &[wgpu::ShaderModule],
+        samples: u32,
+        coverage: coverage::Coverage,
+    ) -> Self {
+        let scene = module(modules, "scene");
+        Self {
+            depth: std::array::from_fn(|v| {
+                depth_pipeline(device, l, scene, v, true, samples, coverage)
+            }),
+            forward: std::array::from_fn(|v| {
+                forward_pipeline(device, l, modules, forward_desc(v, true, samples))
+            }),
+            transparent: std::array::from_fn(|double_sided| {
+                forward_pipeline(
+                    device,
+                    l,
+                    modules,
+                    transparent_desc(double_sided, true, samples),
+                )
+            }),
+            shadow: std::array::from_fn(|c| {
+                shadow_pipeline(
+                    device,
+                    l,
+                    scene,
+                    [
+                        None,
+                        Some("fs_shadow_cutout"),
+                        Some("fs_shadow_glass"),
+                        Some("fs_shadow_dither"),
+                    ][c],
+                    c == 1,
+                    true,
+                )
+            }),
+            reflect: std::array::from_fn(|v| {
+                forward_pipeline(device, l, modules, reflect_desc(v, true))
+            }),
+        }
+    }
+}
+
 impl SampledPipelines {
     fn new(
         device: &wgpu::Device,
@@ -9461,97 +9728,7 @@ impl SampledPipelines {
         coverage: coverage::Coverage,
     ) -> Self {
         let scene = module(modules, "scene");
-        let depth_buffers = vertex_layouts(true);
-        let skin_buffers = skinned_vertex_layouts();
         let samples_constant = [("SAMPLES", samples as f64)];
-        let depth_groups = [Some(&l.globals), Some(&l.material)];
-        // By variant and by skinned: the skinned stage poses the normal too, so it takes every
-        // mesh attribute and the skin stream.
-        let depth = |variant: usize, skinned: bool| {
-            let cutout = variant >= 2;
-            pipeline(
-                device,
-                PipelineDesc {
-                    label: "depth pre-pass",
-                    module: scene,
-                    vs: if skinned {
-                        "vs_depth_skinned"
-                    } else {
-                        "vs_depth"
-                    },
-                    fs: cutout.then_some(if samples > 1 {
-                        coverage.stage("fs_depth_cutout")
-                    } else {
-                        "fs_depth_cutout_1x"
-                    }),
-                    groups: &depth_groups[..1 + cutout as usize],
-                    buffers: if skinned {
-                        &skin_buffers
-                    } else {
-                        &depth_buffers
-                    },
-                    target: None,
-                    depth: Some(depth_state(
-                        true,
-                        wgpu::CompareFunction::Less,
-                        Default::default(),
-                    )),
-                    cull: cull(variant % 2 == 1),
-                    samples,
-                    constants: if cutout && samples > 1 {
-                        &samples_constant
-                    } else {
-                        &[]
-                    },
-                    front_cw: false,
-                },
-            )
-        };
-        let forward = |variant: usize, skinned: bool| {
-            // Cutout: the pre-pass already decided coverage; Equal keeps
-            // exactly those samples and needs no alpha test here.
-            let compare = if variant >= 2 {
-                wgpu::CompareFunction::Equal
-            } else {
-                wgpu::CompareFunction::LessEqual
-            };
-            forward_pipeline(
-                device,
-                l,
-                modules,
-                Forward {
-                    label: "forward",
-                    fs: "fs_main",
-                    variant,
-                    target: HDR.into(),
-                    depth: depth_state(false, compare, Default::default()),
-                    samples,
-                    front_cw: false,
-                    skinned,
-                },
-            )
-        };
-        let transparent = |double_sided: usize, skinned: bool| {
-            forward_pipeline(
-                device,
-                l,
-                modules,
-                Forward {
-                    label: "transparent",
-                    fs: "fs_transparent",
-                    variant: double_sided,
-                    target: wgpu::ColorTargetState {
-                        format: HDR,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    },
-                    depth: depth_state(false, wgpu::CompareFunction::LessEqual, Default::default()),
-                    samples,
-                    front_cw: false,
-                    skinned,
-                },
-            )
-        };
         let blend = |src_factor, dst_factor| wgpu::ColorTargetState {
             format: HDR,
             blend: Some(wgpu::BlendState {
@@ -9568,7 +9745,7 @@ impl SampledPipelines {
             }),
             write_mask: wgpu::ColorWrites::ALL,
         };
-        let glass: [[[wgpu::RenderPipeline; 2]; 2]; 2] = [
+        let glass: [[wgpu::RenderPipeline; 2]; 2] = [
             (
                 "fs_glass_transmit",
                 blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::Src),
@@ -9580,27 +9757,12 @@ impl SampledPipelines {
         ]
         .map(|(fs, target)| {
             std::array::from_fn(|double_sided| {
-                std::array::from_fn(|skinned| {
-                    forward_pipeline(
-                        device,
-                        l,
-                        modules,
-                        Forward {
-                            label: "glass",
-                            fs,
-                            variant: double_sided,
-                            target: target.clone(),
-                            depth: depth_state(
-                                false,
-                                wgpu::CompareFunction::LessEqual,
-                                Default::default(),
-                            ),
-                            samples,
-                            front_cw: false,
-                            skinned: skinned == 1,
-                        },
-                    )
-                })
+                forward_pipeline(
+                    device,
+                    l,
+                    modules,
+                    glass_desc(fs, double_sided, target.clone(), samples),
+                )
             })
         });
         let multisampled = samples > 1;
@@ -9633,16 +9795,21 @@ impl SampledPipelines {
             },
         );
         Self {
-            depth: std::array::from_fn(|v| depth(v, false)),
-            forward: std::array::from_fn(|v| forward(v, false)),
-            transparent: std::array::from_fn(|ds| transparent(ds, false)),
-            glass: std::array::from_fn(|k| std::array::from_fn(|s| glass[k][s][0].clone())),
-            skin: SkinPipelines {
-                depth: std::array::from_fn(|v| depth(v, true)),
-                forward: std::array::from_fn(|v| forward(v, true)),
-                transparent: std::array::from_fn(|ds| transparent(ds, true)),
-                glass: std::array::from_fn(|k| std::array::from_fn(|s| glass[k][s][1].clone())),
-            },
+            depth: std::array::from_fn(|v| {
+                depth_pipeline(device, l, scene, v, false, samples, coverage)
+            }),
+            forward: std::array::from_fn(|v| {
+                forward_pipeline(device, l, modules, forward_desc(v, false, samples))
+            }),
+            transparent: std::array::from_fn(|double_sided| {
+                forward_pipeline(
+                    device,
+                    l,
+                    modules,
+                    transparent_desc(double_sided, false, samples),
+                )
+            }),
+            glass,
             terrain: terrain::pipeline_for(device, l, modules, samples, false),
             impostor: [
                 impostor_pipeline(
@@ -9703,7 +9870,6 @@ impl Pipelines {
         modules: &[wgpu::ShaderModule],
         format: wgpu::TextureFormat,
     ) -> Self {
-        let buffers = vertex_layouts(true);
         let unorm = format.remove_srgb_suffix();
         let fullscreen = |label,
                           name,
@@ -9736,62 +9902,6 @@ impl Pipelines {
                 0 => Float32x3, 1 => Unorm8x4, 2 => Float32, 3 => Float32x3, 4 => Unorm8x4, 5 => Float32
             ],
         };
-        let skin_buffers = skinned_vertex_layouts();
-        let shadow = |fs: Option<&str>, material: bool, skinned: bool| {
-            pipeline(
-                device,
-                PipelineDesc {
-                    label: "shadow",
-                    module: module(modules, "scene"),
-                    vs: if skinned {
-                        "vs_shadow_skinned"
-                    } else {
-                        "vs_shadow"
-                    },
-                    fs,
-                    groups: &[
-                        Some(&l.globals),
-                        material.then_some(&l.material),
-                        Some(&l.cascade),
-                    ],
-                    buffers: if skinned { &skin_buffers } else { &buffers },
-                    target: None,
-                    // Slope-scaled bias against acne on surfaces at grazing
-                    // sun angles; the normal offset in scene.wgsl does the rest.
-                    depth: Some(depth_state(
-                        true,
-                        wgpu::CompareFunction::Less,
-                        wgpu::DepthBiasState {
-                            constant: 1,
-                            slope_scale: 1.5,
-                            clamp: 0.0,
-                        },
-                    )),
-                    // Both sides: CAD shells are not always closed.
-                    cull: None,
-                    samples: 1,
-                    constants: &[],
-                    front_cw: false,
-                },
-            )
-        };
-        let reflect = |variant: usize, skinned: bool| {
-            forward_pipeline(
-                device,
-                l,
-                modules,
-                Forward {
-                    label: "reflection",
-                    fs: "fs_reflect",
-                    variant,
-                    target: HDR.into(),
-                    depth: depth_state(true, wgpu::CompareFunction::Less, Default::default()),
-                    samples: 1,
-                    front_cw: true,
-                    skinned,
-                },
-            )
-        };
         let post = [Some(&l.globals), Some(&l.post)];
         let air = [Some(&l.globals), Some(&l.shafts)];
         let add = wgpu::ColorTargetState {
@@ -9806,27 +9916,17 @@ impl Pipelines {
             }),
             write_mask: wgpu::ColorWrites::ALL,
         };
+        let scene = module(modules, "scene");
         Self {
             shadow: [
-                shadow(None, false, false),
-                shadow(Some("fs_shadow_cutout"), true, false),
-                shadow(Some("fs_shadow_glass"), false, false),
-                shadow(Some("fs_shadow_dither"), false, false),
+                shadow_pipeline(device, l, scene, None, false, false),
+                shadow_pipeline(device, l, scene, Some("fs_shadow_cutout"), true, false),
+                shadow_pipeline(device, l, scene, Some("fs_shadow_glass"), false, false),
+                shadow_pipeline(device, l, scene, Some("fs_shadow_dither"), false, false),
             ],
-            skin_shadow: std::array::from_fn(|c| {
-                shadow(
-                    [
-                        None,
-                        Some("fs_shadow_cutout"),
-                        Some("fs_shadow_glass"),
-                        Some("fs_shadow_dither"),
-                    ][c],
-                    c == 1,
-                    true,
-                )
+            reflect: std::array::from_fn(|v| {
+                forward_pipeline(device, l, modules, reflect_desc(v, false))
             }),
-            reflect: std::array::from_fn(|v| reflect(v, false)),
-            skin_reflect: std::array::from_fn(|v| reflect(v, true)),
             reflect_ground: ground_pipeline(device, l, modules, "fs_reflect_ground", 1, 0),
             reflect_terrain: terrain::pipeline_for(device, l, modules, 1, true),
             reflect_impostor: impostor_pipeline(
@@ -14977,7 +15077,7 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             // Every pass that takes skinned items plans the plain draw and, right after it,
             // the skinned one of the same mesh: the cascades drawn every frame (the cached far
-            // one takes no skinned item), the snow cover map, the depth pre-pass, the forward
+            // one and the snow cover map take no skinned item), the depth pre-pass, the forward
             // pass and the pond's reflection.
             let cascades = r.cascades();
             let view_proj = r.proj * r.view;
@@ -14995,15 +15095,6 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
                 })
                 .collect();
             passes.extend([
-                (
-                    Pass::Shadow {
-                        far: false,
-                        coarse: false,
-                        cascade: usize::MAX,
-                    },
-                    r.snow_cover.expect("a cover map"),
-                    false,
-                ),
                 (Pass::Depth, view_proj, true),
                 (Pass::Forward, view_proj, true),
                 (
@@ -15393,5 +15484,86 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
         r.remove_item(b);
         r.remove_item(a);
         assert_eq!(r.palettes.ranges.used(), 0);
+    }
+
+    /// The skinned pipelines come with the first skinned item: a renderer without any has none
+    /// (nothing to compile at start-up, and a skinned mesh in a plain item needs none), and a
+    /// quality change makes them again for the new shaders or sample count, after which the item
+    /// still draws: it poses, and at identity it draws what a plain item of the mesh draws.
+    #[test]
+    fn the_skinned_pipelines_come_with_the_first_skinned_item() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 2.0));
+        // The same scene, plain: what the skinned item at identity must draw.
+        let plain_picture = |quality: Quality| {
+            let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+            look_at_arm(&mut r);
+            r.set_quality(quality);
+            let material = r.add_material(&Material::default());
+            let mesh = r.add_mesh(&arm(true, 20).mesh()).expect("mesh");
+            r.add_item(mesh, material, &[at(0.0), at(1.0)]);
+            assert!(r.skin_pipelines.is_none(), "a plain scene has none");
+            settled(&mut r, &device, &queue, "lazy-plain")
+        };
+        let mut r = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        look_at_arm(&mut r);
+        assert!(r.skin_pipelines.is_none(), "none before a skinned item");
+        let material = r.add_material(&Material::default());
+        let mesh = r.add_mesh(&arm(true, 20).mesh()).expect("mesh");
+        r.add_item(mesh, material, &[at(0.0)]);
+        for _ in 0..3 {
+            frame(&device, &queue, &mut r);
+        }
+        assert!(
+            r.skin_pipelines.is_none(),
+            "a skinned mesh in a plain item needs none"
+        );
+        let item = r
+            .add_skinned_item(mesh, material, &[at(1.0)])
+            .expect("skinned item");
+        assert!(
+            r.skin_pipelines.is_some(),
+            "made for the first skinned item"
+        );
+        // A pipeline made again is another handle (the set lives where it did).
+        let mut made = r.skin_pipelines.as_ref().expect("made").depth[0].clone();
+        let mut previous = r.quality;
+        // Other shaders (HIGH and ULTRA shade in full, LOW fast) or another sample count (the
+        // HIGH pre-pass with 4x MSAA): made again. A change of shadow filter only, or between
+        // LOW and MEDIUM (the same shaders, one sample), keeps them. After each, the item draws
+        // as a plain one does.
+        let filter = Quality {
+            shadow_filter: ShadowFilter::Pcf {
+                taps: 16,
+                radius_m: 0.05,
+            },
+            ..Quality::MEDIUM
+        };
+        for quality in [Quality::HIGH, Quality::LOW, filter, Quality::ULTRA] {
+            r.set_quality(quality);
+            let skin = r.skin_pipelines.as_ref().expect("still there");
+            let again = quality.fast_shading != previous.fast_shading
+                || quality.samples() != previous.samples();
+            assert_eq!(
+                skin.depth[0] != made,
+                again,
+                "{quality:?}: made again when the shaders or the sample count change, kept otherwise"
+            );
+            made = skin.depth[0].clone();
+            previous = quality;
+            let rest = settled(&mut r, &device, &queue, "lazy-rest");
+            assert_same_picture(
+                &plain_picture(quality),
+                &rest,
+                "at identity the skinned item draws what a plain one does",
+            );
+            r.set_instance_palette(item, 0, &swing(90.0))
+                .expect("palette");
+            frame(&device, &queue, &mut r);
+            let posed = snap(&mut r, &device, &queue, "lazy-posed");
+            assert_other_picture(&rest, &posed, "{quality:?}: the skinned item poses");
+            r.set_instance_palette(item, 0, &[Mat4::IDENTITY; 2])
+                .expect("palette");
+        }
     }
 }
