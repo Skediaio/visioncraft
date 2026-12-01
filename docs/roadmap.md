@@ -30,6 +30,12 @@ nothing here is a promise of a date.
   turned by the sidereal time; defaults unchanged); glTF occlusion per the spec (only from
   `occlusionTexture`, with its strength; `normalTexture.scale`); a headless `view.render` draws
   a project's imported objects instead of their stand-in boxes, and refuses files over 64 MiB.
+- **v0.2.5** (released): a `.3dcraft` part's faces get the colours 3DCraft's own rule gives
+  them (inherited through cuts and fillets, a face's own colour, the colour of a coloured tool
+  body), read from an in-memory craft3d-engine glTF export while our finer meshing stays;
+  `.3dcraftasm` assemblies open in the app, the CLI and `model.add`, their parts placed (packed
+  parts only; face names `<instance>/<face>`). Costs: a part import is ~200 ms slower (the villa),
+  and the wasm grows by 2.85 MB gzip (page) and 3.0 MB (import worker).
 - **v0.2.4** (released): a still or a photo of a scene with skinned items draws at another
   quality than the live view (the picture gets skinned pipelines of its own sample count and
   shading; nothing new is built for a scene without skinning).
@@ -50,12 +56,6 @@ nothing here is a promise of a date.
 
 ## In progress
 
-- **v25 `.3dcraft` colours and assemblies (2026-12-01):** a part's faces get the colours
-  3DCraft's own rule gives them (a body keeps its source body's colour through cuts, fillets and
-  patterns; a face can have a colour of its own, or keep the colour of the coloured body it came
-  from), read from an in-memory craft3d-engine glTF export while our own finer per-body meshing
-  stays. `.3dcraftasm` assemblies open too, with their parts placed, through the same engine
-  export (retried once without the angle criterion when a part fails with it).
 - **Denser borders:** `planting.add_border {outline | area, style: cottage | prairie | shade | dry,
   front | facing, height_range, species, closure, drift_m, seed}` plants a layered perennial
   border from a curated species list per style (all built-in species with growth data): short at
