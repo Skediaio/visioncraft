@@ -1874,7 +1874,8 @@ struct SampledPipelines {
 /// double-sidedness (a skinned item of glass draws with it too: there are no skinned glass
 /// twins), the shadow pass by category and the planar reflection by variant. Made on the first
 /// `Renderer::add_skinned_item` and made again on a quality change while the renderer has
-/// skinned items (`set_quality`), so a scene without any never compiles them.
+/// skinned items (`set_quality`), so a scene without any never compiles them. A still or a photo
+/// at another quality than the live view's stands in its own set for that picture (`still.rs`).
 struct SkinnedPipelines {
     depth: [wgpu::RenderPipeline; 4],
     forward: [wgpu::RenderPipeline; 4],
@@ -17707,5 +17708,49 @@ fn cs_skin(@builtin(global_invocation_id) id: vec3<u32>) {
             r.set_instance_palette(item, 0, &[Mat4::IDENTITY; 2])
                 .expect("palette");
         }
+    }
+
+    /// A still at another quality than the live view (here MEDIUM, the still HIGH: other shaders
+    /// and 4x MSAA) draws its skinned items with the picture's own skinned pipelines and puts the
+    /// live ones back: after it the set is the one from before. A still of a plain scene makes
+    /// none: a scene without skinning compiles nothing for it.
+    #[test]
+    fn a_still_at_another_quality_puts_the_live_skinned_pipelines_back() {
+        let (device, queue) = pollster::block_on(headless_device()).expect("device");
+        let mut r = Renderer::with_quality(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            Quality::MEDIUM,
+        );
+        look_at_arm(&mut r);
+        let material = r.add_material(&Material::default());
+        let mesh = r.add_mesh(&arm(true, 20).mesh()).expect("mesh");
+        let at = Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0));
+        let (view, proj, eye) = (r.view, r.proj, r.eye);
+        // A plain scene first.
+        let plain = r.add_item(mesh, material, &[at]);
+        r.render_still(64, 36, view, proj, eye)
+            .expect("a plain still")
+            .wait()
+            .expect("pixels");
+        assert!(
+            r.skin_pipelines.is_none(),
+            "a plain scene's still makes none"
+        );
+        // Then the skinned item.
+        r.remove_item(plain);
+        r.add_skinned_item(mesh, material, &[at])
+            .expect("skinned item");
+        let made = r.skin_pipelines.as_ref().expect("made").depth[0].clone();
+        r.render_still(64, 36, view, proj, eye)
+            .expect("a still at another quality")
+            .wait()
+            .expect("pixels");
+        assert_eq!(
+            r.skin_pipelines.as_ref().expect("back").depth[0],
+            made,
+            "the live skinned pipelines again"
+        );
     }
 }
