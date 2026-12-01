@@ -112,6 +112,7 @@ pub fn import_3dcraft(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
             model.faces.push(Face {
                 name: name.to_string(),
                 body: body_index,
+                color: None,
             });
         }
 
@@ -261,6 +262,7 @@ pub fn import_obj(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
         model.faces.push(Face {
             name: name.clone(),
             body,
+            color: None,
         });
         model
             .triangle_faces

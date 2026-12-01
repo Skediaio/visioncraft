@@ -545,7 +545,11 @@ impl Builder {
             let face = m.faces.len() as u32;
             m.triangle_faces.extend(tris.iter().map(|_| face));
             m.triangles.extend(tris);
-            m.faces.push(Face { name, body: 0 });
+            m.faces.push(Face {
+                name,
+                body: 0,
+                color: None,
+            });
         }
         let end = m.triangles.len() as u32;
         let body = Body::new(&m, (id.into(), name.into()), None, 0..end);
