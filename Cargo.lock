@@ -513,7 +513,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft3d-assembly"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+dependencies = [
+ "craft3d-math",
+]
+
+[[package]]
 name = "craft3d-brep"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+
+[[package]]
+name = "craft3d-changelog"
 version = "0.3.0"
 source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
 
@@ -525,6 +538,41 @@ dependencies = [
  "craft3d-expr",
  "craft3d-math",
  "serde",
+]
+
+[[package]]
+name = "craft3d-drawing"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "craft3d-engine"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+dependencies = [
+ "craft3d-assembly",
+ "craft3d-changelog",
+ "craft3d-doc",
+ "craft3d-drawing",
+ "craft3d-expr",
+ "craft3d-fcstdread",
+ "craft3d-font",
+ "craft3d-format",
+ "craft3d-geom",
+ "craft3d-io",
+ "craft3d-kernel",
+ "craft3d-math",
+ "craft3d-meshio",
+ "craft3d-ops",
+ "craft3d-regen",
+ "craft3d-render",
+ "craft3d-stepread",
+ "craft3d-tess",
+ "craft3d-topo",
+ "serde_json",
 ]
 
 [[package]]
@@ -577,6 +625,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft3d-io"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+dependencies = [
+ "craft3d-doc",
+ "craft3d-drawing",
+ "craft3d-geom",
+ "craft3d-kernel",
+ "craft3d-math",
+ "craft3d-meshio",
+ "craft3d-step",
+ "craft3d-tess",
+ "craft3d-topo",
+]
+
+[[package]]
 name = "craft3d-kernel"
 version = "0.3.0"
 source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
@@ -595,6 +659,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft3d-meshio"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+dependencies = [
+ "craft3d-zipstore",
+ "libm",
+]
+
+[[package]]
+name = "craft3d-ops"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+dependencies = [
+ "craft3d-doc",
+]
+
+[[package]]
 name = "craft3d-regen"
 version = "0.3.0"
 source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
@@ -610,6 +691,16 @@ dependencies = [
  "craft3d-stepread",
  "craft3d-tess",
  "craft3d-topo",
+]
+
+[[package]]
+name = "craft3d-render"
+version = "0.3.0"
+source = "git+https://github.com/johancoppens/3dcraft?tag=v0.3.0#c6b7609dfa22c6e6caae75806efab56c6e908a37"
+dependencies = [
+ "craft3d-math",
+ "craft3d-tess",
+ "png 0.17.16",
 ]
 
 [[package]]
@@ -3446,12 +3537,15 @@ name = "visioncraft-core"
 version = "0.2.4"
 dependencies = [
  "craft3d-doc",
+ "craft3d-engine",
  "craft3d-format",
  "craft3d-regen",
+ "craft3d-render",
  "craft3d-tess",
  "craft3d-topo",
  "craft3d-zipstore",
  "earcutr",
+ "gltf",
  "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
