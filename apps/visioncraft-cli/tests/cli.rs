@@ -383,6 +383,63 @@ fn hinge_glb() -> Vec<u8> {
     out
 }
 
+/// A sheet lying on the ground as a GLB: an `n` x `n` grid of 1 m quads from the origin along
+/// +x and +z, two triangles each (`2n^2` triangles), one primitive without a material.
+fn sheet_glb(n: usize) -> Vec<u8> {
+    let mut bin = Vec::new();
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut vertex = |x: f32, z: f32| {
+        let v = [x, 0.0, z];
+        bin.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    };
+    for i in 0..n {
+        for j in 0..n {
+            let (x, z) = (i as f32, j as f32);
+            for (dx, dz) in [
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (0.0, 1.0),
+                (1.0, 0.0),
+                (1.0, 1.0),
+                (0.0, 1.0),
+            ] {
+                vertex(x + dx, z + dz);
+            }
+        }
+    }
+    let doc = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [{
+            "bufferView": 0, "componentType": 5126, "count": 6 * n * n, "type": "VEC3",
+            "min": lo, "max": hi,
+        }],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": bin.len()}],
+        "buffers": [{"byteLength": bin.len()}],
+    });
+    let mut j = serde_json::to_vec(&doc).unwrap();
+    while !j.len().is_multiple_of(4) {
+        j.push(b' ');
+    }
+    let total = 12 + 8 + j.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend(b"glTF");
+    out.extend(2u32.to_le_bytes());
+    out.extend((total as u32).to_le_bytes());
+    out.extend((j.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(&j);
+    out.extend((bin.len() as u32).to_le_bytes());
+    out.extend(b"BIN\0");
+    out.extend(&bin);
+    out
+}
+
 /// The clip commands through the built program: listed, and run one after the other on a
 /// script's own imported hinge (its file in the project's folder): the clip plays from its
 /// start, the pose comes back half a second in, a flash is added. None of it is saved.
@@ -536,6 +593,103 @@ fn render_draws_a_picture_that_is_not_blank() {
     if let Ok(target) = std::env::var("VISIONCRAFT_RENDER_OUT") {
         std::fs::write(target, &bytes).unwrap();
     }
+}
+
+/// A project's imported object is drawn as its model, not as its stand-in box: a sheet of 1152
+/// triangles planted as `user:uo1` adds at least that many triangles to the picture, where the
+/// box is a dozen (the same camera, so nothing else in the picture changes); and once the
+/// object's file is gone the picture says which object it could not draw. Needs a GPU:
+/// `cargo test -p visioncraft-cli -- --ignored`.
+#[test]
+#[ignore]
+fn render_draws_an_imported_object_not_its_stand_in() {
+    const N: usize = 24;
+    let triangles = (2 * N * N) as u64;
+    let d = dir("imported-object");
+    std::fs::create_dir_all(d.join("objects")).unwrap();
+    std::fs::write(d.join("objects/sheet.glb"), sheet_glb(N)).unwrap();
+    let object = [
+        "--cmd",
+        "object.add",
+        "--params",
+        r#"{"name": "Sheet", "file": "objects/sheet.glb", "size_m": [24, 0.01, 24]}"#,
+    ];
+    for (out, planted) in [("plain.visioncraft", false), ("sheet.visioncraft", true)] {
+        let mut args = vec!["run", "--new", "{}"];
+        args.extend(object);
+        if planted {
+            args.extend([
+                "--cmd",
+                "planting.add_single",
+                "--params",
+                r#"{"name": "Sheet", "asset": "user:uo1", "position": [0, 0, 0]}"#,
+            ]);
+        }
+        args.extend(["--out", out]);
+        let made = cli(&args, &d);
+        assert!(
+            made.status.success(),
+            "{out}: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    }
+    // From the south and above, over the sheet (24 m from the origin along +x and +z).
+    let picture = |file: &str| {
+        let out = cli(
+            &[
+                "render",
+                file,
+                "--out",
+                "picture.png",
+                "--size",
+                "640x360",
+                "--camera",
+                "12,14,40,12,0,12",
+                "--fov",
+                "50",
+                "--time",
+                "12:00",
+            ],
+            &d,
+        );
+        assert!(
+            out.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        lines(&out).remove(0)
+    };
+    let plain = picture("plain.visioncraft");
+    let without = plain["stats"]["triangles"].as_u64().unwrap();
+    let sheet = picture("sheet.visioncraft");
+    let with = sheet["stats"]["triangles"].as_u64().unwrap();
+    assert!(
+        with >= without + triangles,
+        "the sheet adds {} triangles to the picture without it; its model is {triangles}, its \
+         stand-in box a dozen (with {with}, without {without})",
+        with.saturating_sub(without)
+    );
+
+    // The file gone: the box again, and a problem names the object.
+    std::fs::remove_file(d.join("objects/sheet.glb")).unwrap();
+    let gone = picture("sheet.visioncraft");
+    let box_only = gone["stats"]["triangles"].as_u64().unwrap();
+    assert!(
+        box_only < with,
+        "without its file the object is its stand-in: {box_only} triangles, with the model \
+         {with}"
+    );
+    let said: Vec<&str> = gone["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        said.iter()
+            .any(|p| p.contains("objects/sheet.glb") && p.contains("Sheet")),
+        "{said:?}"
+    );
 }
 
 /// A photo of a skewed facade on the south wall of a block, straightened by its four corners:
