@@ -1947,7 +1947,8 @@ impl Scene {
                                 &project.site,
                                 project.view.weathering,
                             )
-                        } else if let Some(c) = model.bodies[f.body as usize].color {
+                        } else if let Some(c) = f.color.or(model.bodies[f.body as usize].color) {
+                            // A face's own colour first, then its body's: 3DCraft's rule.
                             Look {
                                 color: c,
                                 roughness: 0.7,

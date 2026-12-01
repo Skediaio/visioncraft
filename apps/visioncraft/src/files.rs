@@ -46,11 +46,12 @@ fn spawn(fut: impl Future<Output = ()> + 'static) {
     wasm_bindgen_futures::spawn_local(fut);
 }
 
-pub const OPEN_EXTENSIONS: [&str; 10] = [
+pub const OPEN_EXTENSIONS: [&str; 11] = [
     "png",
     "jpg",
     "jpeg",
     "3dcraft",
+    "3dcraftasm",
     "obj",
     "visioncraft",
     "zip",

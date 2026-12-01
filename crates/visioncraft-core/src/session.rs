@@ -78,10 +78,10 @@ impl Session {
             spec(
                 "model.add",
                 "Add Model",
-                "Adds a model (a CAD file or OBJ the app loads from `source`) to the project.",
+                "Adds a model the app loads from `source` to the project: a 3DCraft part (`.3dcraft`), a 3DCraft assembly (`.3dcraftasm`, placed by its mates) or an OBJ. A 3DCraft model's faces carry the colours 3DCraft gives them.",
                 vec![
                     param("name", ParamType::String, "Display name.").required(),
-                    param("kind", ParamType::String, "File format of the source.")
+                    param("kind", ParamType::String, "File format of the source: `3dcraft` for a `.3dcraft` part or a `.3dcraftasm` assembly, `obj` for an OBJ.")
                         .required()
                         .allowed(&["3dcraft", "obj"]),
                     param("source", ParamType::String, "A path relative to the project file, or a URL.").required(),
