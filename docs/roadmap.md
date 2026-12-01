@@ -305,6 +305,11 @@ nothing here is a promise of a date.
 
 ## Next
 
+- **3DCraft's engine only in the import worker (GameCraft review of v0.2.5, 2026-12-01):** the
+  page wasm grew by 2.85 MB gzip in v0.2.5 because `Studio::import` (the fallback when the import
+  worker cannot start) keeps `import_3dcraft` and craft3d-engine reachable from the page. Check
+  whether the page can do without that fallback on the web (or load it lazily), so the engine
+  lives only in `import_worker.wasm`; measure both bundles before and after.
 - **A far level for skinned characters (GameCraft, 2026-12-01):** a skinned item has one level
   and no cull distance, so 50 walking characters each cost a full skinned draw however far away.
   Give a skinned item a rigid far level (a posed snapshot or an impostor) and a cull distance,
