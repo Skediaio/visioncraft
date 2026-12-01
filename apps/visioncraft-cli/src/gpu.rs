@@ -97,6 +97,18 @@ impl Pictures for GpuPictures {
                 store.provide(file, bytes.clone());
             }
         }
+        // Imported objects: the same, by the file the project names (`objects/*.glb`), as the
+        // window holds them; without them the store reads the library folder, finds nothing,
+        // and the object stays its stand-in box.
+        for (file, bytes) in &request.objects {
+            let store = &mut s.scene.library.store;
+            if store
+                .provided(file)
+                .is_none_or(|held| !Arc::ptr_eq(&held, bytes))
+            {
+                store.provide(file, bytes.clone());
+            }
+        }
         // Plants: the host's catalogue, for the sizes the sun-hours map casts crowns from.
         for a in &request.assets {
             if !s.assets.iter().any(|x| x.id == a.id) {

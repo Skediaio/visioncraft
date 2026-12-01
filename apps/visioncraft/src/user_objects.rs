@@ -10,8 +10,10 @@ use std::sync::Arc;
 use visioncraft_core::UserObject;
 use visioncraft_core::catalog::{Asset, Category, Lod, Origin};
 
-/// A `.glb` larger than this is refused: it would not stream or draw well on the web.
-pub const MAX_GLB_BYTES: usize = 64 * 1024 * 1024;
+/// A `.glb` larger than this is refused: it would not stream or draw well on the web. The limit
+/// itself is the automation crate's, which a headless host applies to a project's object files
+/// before it reads them (`visioncraft_automation::MAX_OBJECT_BYTES`).
+pub const MAX_GLB_BYTES: usize = visioncraft_automation::MAX_OBJECT_BYTES;
 
 /// What an imported file gives: its size in metres (x, y, z of its bounds) and a picture for the
 /// browser (its first embedded image), if any.

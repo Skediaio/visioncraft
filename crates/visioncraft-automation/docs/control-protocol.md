@@ -170,7 +170,13 @@ each one undo step; the films are in `document.inspect`'s `films`. The orbit's a
 the centre, positive counter-clockwise seen from above (like `rotation_y_deg`).
 
 `view.render` draws with the app's own renderer (the window-free studio) on a headless GPU
-device made at the first picture; plants are grown before the picture is taken. The camera is
+device made at the first picture; plants are grown before the picture is taken. The project's
+imported objects (`object.add`) are drawn from their own files beside the project file, as the
+window shows them: the host reads each `objects/*.glb` when the project is opened or the object
+added, and hands it to the renderer with the plan photos. One whose file is missing, is not a
+GLB or is over 64 MB is drawn as its stand-in box and named under `problems` (`imported object
+<name> (<file>) shows its stand-in: ...`); one the loader refuses (nothing to draw, a picture the
+GPU refuses) is named there too. The camera is
 the viewpoint's (by id or name, with its time when it has one), else `camera {position, target,
 fov_y_deg? = 50}`, else the whole scene framed from the default orbit. `time` changes the picture
 only, never the project.
