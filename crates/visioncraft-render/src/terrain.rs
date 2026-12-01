@@ -468,10 +468,12 @@ pub(crate) fn pipeline_for(
             ],
             buffers: &buffers,
             target: Some(crate::HDR.into()),
+            // The reflection pass writes the camera's depth; the forward pass draws over
+            // what the pre-pass and the rest of the scene left.
             depth: Some(if reflect {
-                depth_state(true, wgpu::CompareFunction::Less, Default::default())
+                depth_state(true, crate::NEARER, Default::default())
             } else {
-                depth_state(false, wgpu::CompareFunction::LessEqual, Default::default())
+                depth_state(false, crate::NEARER_OR_EQUAL, Default::default())
             }),
             cull: Some(wgpu::Face::Back),
             samples,

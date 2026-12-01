@@ -37,7 +37,9 @@ struct SeaParams {
 const SEA_RINGS: u32 = 96u;
 const SEA_SEGMENTS: u32 = 128u;
 const SEA_GROWTH: f32 = 1.1361; // 0.25 m * 1.1361^94 = 40 km
-const SEA_DEPTH: f32 = 0.999999;
+// The far rings end this short of the far plane (17 x 2^-24): behind the endless ground's own
+// limit (scene.wgsl `GROUND_GAP`), so the sea covers the ground out to the horizon.
+const SEA_GAP: f32 = 1.0132789611816406e-6;
 const GRAVITY: f32 = 9.81;
 
 fn sea_outline_point(i: u32) -> vec2<f32> {
@@ -251,7 +253,7 @@ fn vs_sea(@builtin(vertex_index) vi: u32) -> Varying {
     let world = vec3<f32>(p.x + offset.x, sea.surface.x + offset.y, p.y + offset.z);
     var out: Varying;
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
-    out.clip.z = min(out.clip.z, out.clip.w * SEA_DEPTH);
+    out.clip.z = nearer(out.clip.z, out.clip.w * before_far(SEA_GAP));
     out.world = world;
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
     out.face = 0xfffffffdu;
@@ -515,6 +517,8 @@ fn fs_sea(in: Varying) -> @location(0) vec4<f32> {
 fn vs_sea_wet(@builtin(vertex_index) vi: u32) -> Varying {
     var out: Varying;
     out.clip = fullscreen(vi);
+    // z = 0 on purpose, in either direction of the buffer: the wet band's pipeline tests
+    // `Always` and writes no depth (sea.rs).
     out.clip.z = 0.0;
     return out;
 }
@@ -523,8 +527,7 @@ fn vs_sea_wet(@builtin(vertex_index) vi: u32) -> Varying {
 fn sea_wet_world(pixel: vec2<f32>) -> vec4<f32> {
     let below = textureLoad(linear_depth, vec2<i32>(pixel), 0).r;
     let ndc = vec2<f32>(pixel.x * g.viewport.z * 2.0 - 1.0, 1.0 - pixel.y * g.viewport.w * 2.0);
-    let h = g.inv_view_proj * vec4<f32>(ndc, 0.5, 1.0);
-    let ray = normalize(h.xyz / h.w - g.camera.xyz);
+    let ray = normalize(ndc_ray(ndc));
     let forward = -normalize(vec3<f32>(g.view[0][2], g.view[1][2], g.view[2][2]));
     let world = g.camera.xyz + ray * (below / max(dot(ray, forward), 1e-3));
     return vec4<f32>(world, select(1.0, 0.0, below > SKY_DEPTH * 0.5));

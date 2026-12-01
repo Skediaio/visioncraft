@@ -3,6 +3,51 @@
 What was decided for VisionCraft, why, what was rejected instead, and when to look at it again.
 One dated section per decision, newest first.
 
+## The camera's depth buffer is reversed-Z, and the host's projection stays standard
+
+*Decided 30 November 2026 (v17).*
+
+**What.** Every depth buffer the camera fills (`Depth32Float`: the depth pre-pass, the forward,
+transparent, glass, sky, ground, sea and rain passes over it, and each planar water reflection's)
+is reversed-Z: cleared to 0, the near plane at 1, tested with `Greater` or `GreaterEqual` (`Equal`
+stays where it was, on the cutouts and the impostors over the pre-pass). `Renderer::set_camera`
+still takes a standard projection with depth 0..1. The renderer keeps it for everything it
+computes itself (culling, `shadow::near_far` and the cascades' splits, the water ranking, LOD,
+`project`), and `write_globals` gives the GPU the reversed copy (`projection::reverse_z`: each
+column's z becomes w - z, exact for glam's matrices and `perspective_infinite_reverse_rh` bit for
+bit). The shadow cascades, the snow cover map, the impostor bakes and the hardware calibration
+stay standard Z: they are orthographic maps, and nothing is gained by turning them. In WGSL one
+constant, `FAR_DEPTH`, with four helpers (`before_far`, `nearer`, `at_far`, `in_front_of_near`),
+stands for the buffer's reads and writes; `linear_depth_of` solves the general matrix, so the
+linear depth every screen-space pass reads is unchanged. The pixel ray through a point of the
+screen (`ndc_ray`) is taken from the projection, not from a point reconstructed at one depth.
+
+The public side is `projection::perspective(fov, aspect, near, far)`, with no far plane the
+infinite one, and `projection::depth_resolution(proj, distance)`, the smallest gap the buffer
+tells apart at a distance. No host has to change anything: a standard projection renders the
+same picture, within the precision.
+
+**Why.** A standard depth buffer tells two surfaces apart from `2^-24 x distance^2 / near` on:
+with a 10 cm near plane 9.6 cm at 400 m and 60 cm at 1 km, with 1 cm ten times less. GameCraft
+wants what a character holds drawn from 1 cm from the eye (its `docs/decisions.md`, 2026-11-30:
+at a cheek weld the rifle's receiver is 5 to 10 cm away), and measured that with a 1 cm near
+plane a box 12 cm inside a wall showed through from 400 m and a room 7 m behind a facade from
+2 km. A reversed buffer resolves `2^-24 x distance` at any near plane: 0.024 mm at 400 m, 0.12 mm
+at 2 km, 0.3 mm at 5 km. (GameCraft's table row "400 m, reversed-Z: 2.4 cm" should read
+0.024 mm: 400 m x 2^-24 is 2.4e-5 m.)
+
+**Rejected.** A separate pass with its own projection for what is held, over a cleared or a
+partitioned depth range: it needs a second set of shadows, occlusion and haze that agree with the
+frame's, and a depth-tested overlay that matches both. A float buffer with a logarithmic depth
+in the shaders: writes to `frag_depth` in every stage, and no early depth test.
+
+**Tests.** `tests/depth.rs`: a box 12 cm inside a wall stays hidden from 400 m and a room 7 m
+behind a facade from 2 km with a 1 cm near plane and an infinite far plane (on llvmpipe 127 and
+4916 pixels showed through before, 0 after); what is 2 cm from the eye is drawn and 0.2 cm is
+clipped; an infinite far plane keeps the sky, the ground and the overlay; the sky seen from 6 km
+out does not depend on the near plane. **Look again** when a host wants to read the depth buffer
+itself (a depth-of-field of its own, a pick): give it the reversed matrix with it.
+
 ## Mesh arenas grow by copy only while they are small, and a host can reserve their room
 
 *Decided 30 November 2026 (v16).*
