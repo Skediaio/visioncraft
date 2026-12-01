@@ -30,6 +30,9 @@ nothing here is a promise of a date.
   turned by the sidereal time; defaults unchanged); glTF occlusion per the spec (only from
   `occlusionTexture`, with its strength; `normalTexture.scale`); a headless `view.render` draws
   a project's imported objects instead of their stand-in boxes, and refuses files over 64 MiB.
+- **v0.2.4** (released): a still or a photo of a scene with skinned items draws at another
+  quality than the live view (the picture gets skinned pipelines of its own sample count and
+  shading; nothing new is built for a scene without skinning).
 - **v0.2.2** (released): planar reflections seal their cascades as the camera's view does (the
   far shadow map is no longer redrawn for a mover with water in view, and a stale shadow on the
   sea is fixed); the AppImage finds the asset library beside the `.AppImage` file or in
