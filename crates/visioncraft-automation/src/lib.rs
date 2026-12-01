@@ -37,8 +37,8 @@ pub mod rpc;
 mod sheet;
 
 pub use host::{
-    Access, Animations, Headless, Host, HostState, LoadedModel, PhotoRequest, PictureShadowFilter,
-    Pictures, RenderRequest, Rendered,
+    Access, Animations, Headless, Host, HostState, LoadedModel, MAX_OBJECT_BYTES, PhotoRequest,
+    PictureShadowFilter, Pictures, RenderRequest, Rendered,
 };
 pub use inspect::{
     LightCheckQuery, SkyVisJob, SunGrid, SunGridJob, SunGridQuery, light_check, sky_scene,

@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use visioncraft_automation::commands::execute;
@@ -257,6 +258,43 @@ fn an_object_added_after_opening_is_read_and_an_undone_one_is_not_handed_over() 
     assert!(
         files(&asked).is_empty(),
         "an undone object is not handed over"
+    );
+}
+
+#[test]
+fn a_file_over_the_limit_is_refused_by_its_size_and_not_read() {
+    let dir = folder("toolarge", &[("Whale", "objects/whale.glb", None)]);
+    // A sparse file one byte over the limit whose first bytes are a GLB's: were it read, it
+    // would be handed over like any other.
+    let mut f = std::fs::File::create(dir.join("objects/whale.glb")).unwrap();
+    f.write_all(b"glTF").unwrap();
+    let over = visioncraft_automation::MAX_OBJECT_BYTES as u64 + 1;
+    f.set_len(over).unwrap();
+    drop(f);
+    assert_eq!(
+        std::fs::metadata(dir.join("objects/whale.glb"))
+            .unwrap()
+            .len(),
+        over
+    );
+    let (mut h, asked) = host(&dir);
+    let out = render(&mut h);
+    assert!(
+        files(&asked).is_empty(),
+        "an oversized file is not handed over: {:?}",
+        files(&asked)
+    );
+    let why = h.state.object_missing.get("objects/whale.glb").unwrap();
+    assert!(
+        why.contains("objects/whale.glb") && why.contains("65 MB") && why.contains("64 MB"),
+        "the reason names the file and the limit: {why}"
+    );
+    assert!(
+        problems(&out)
+            .iter()
+            .any(|p| p.contains("objects/whale.glb") && p.contains("65 MB")),
+        "{:?}",
+        problems(&out)
     );
 }
 

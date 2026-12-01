@@ -259,6 +259,11 @@ impl Access {
     }
 }
 
+/// The most an imported object's file may be: a larger one is not read, so a host never holds
+/// an arbitrarily large file in memory for a project that names it. The window's own import
+/// limit (`MAX_GLB_BYTES` in the app) is this constant.
+pub const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Everything a host keeps beside its session.
 #[derive(Default)]
 pub struct HostState {
@@ -377,13 +382,25 @@ impl HostState {
     }
 
     /// Reads an imported object's file (relative to the project file): the GLB's bytes. A message
-    /// for a file that is missing, cannot be read or is not a GLB; whether it has anything to
-    /// draw is the renderer's to say (in the picture's `problems`).
+    /// for a file that is missing, cannot be read, is over [`MAX_OBJECT_BYTES`] or is not a GLB;
+    /// whether it has anything to draw is the renderer's to say (in the picture's `problems`).
     pub fn load_object(&self, file: &str) -> Result<Arc<[u8]>, String> {
         if file.contains("://") {
             return Err(format!("`{file}`: objects from a URL are not loaded here"));
         }
         let path = self.access.resolve(file, false, self.base().as_deref())?;
+        // Its size first: a file over the limit is never read into memory.
+        let len = std::fs::metadata(&path)
+            .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?
+            .len();
+        if len > MAX_OBJECT_BYTES as u64 {
+            const MB: u64 = 1024 * 1024;
+            return Err(format!(
+                "`{file}` is {} MB; an imported object's file may be at most {} MB",
+                len.div_ceil(MB),
+                MAX_OBJECT_BYTES / MB as usize
+            ));
+        }
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
         if !is_glb(&bytes) {
