@@ -1,6 +1,7 @@
 // The sky: three sources of radiance (kcd/m2, without exposure), chosen by
 // g.sky.x, used for the background, the environment cube, the ambient SH
-// and the haze colour.
+// and the haze colour. The stars and the moon are drawn over it (`stars`,
+// `moon_disc`), the sun's disc in fs_sky.
 //
 // 0. Preetham, Shirley & Smits, "A Practical Analytic Model for Daylight",
 //    SIGGRAPH 1999 (Perez luminance distribution, Appendix A). The
@@ -24,7 +25,7 @@ fn perez(cos_theta: f32, gamma: f32, cos_gamma: f32) -> vec3<f32> {
 fn preetham(dir: vec3<f32>) -> vec3<f32> {
     // Below the horizon the model is undefined: use the horizon, dimmed.
     let cos_theta = max(dir.y, 0.001);
-    let cos_gamma = clamp(dot(normalize(vec3<f32>(dir.x, cos_theta, dir.z)), g.sun_dir.xyz), -1.0, 1.0);
+    let cos_gamma = clamp(dot(normalize(vec3<f32>(dir.x, cos_theta, dir.z)), g.sky_dir.xyz), -1.0, 1.0);
     let yxy = g.zenith.xyz * perez(cos_theta, acos(cos_gamma), cos_gamma);
     // CIE xyY -> XYZ -> linear sRGB (IEC 61966-2-1 matrix, D65).
     let big_y = yxy.x;
@@ -67,12 +68,13 @@ fn equirect_uv(dir: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(u, v);
 }
 
-// The physical sky per unit sun illuminance. The LUT stores parameter 0
+// The physical sky per unit sun illuminance. Both analytic skies are lit from g.sky_dir: the
+// sun, or the moon when it outshines the sun's twilight (lib.rs `Lights`). The LUT stores parameter 0
 // and 1 at the first and last texel centres (the sampler repeats in u for
 // the HDRI; this lookup never reaches the edge, so it does not wrap).
 fn sky_view(dir: vec3<f32>) -> vec3<f32> {
     let size = vec2<f32>(textureDimensions(sky_tex));
-    let uv = 0.5 / size + sky_view_uv(dir, g.sun_dir.xyz) * (1.0 - 1.0 / size);
+    let uv = 0.5 / size + sky_view_uv(dir, g.sky_dir.xyz) * (1.0 - 1.0 / size);
     return textureSampleLevel(sky_tex, env_sampler, uv, 0.0).rgb;
 }
 
@@ -303,11 +305,13 @@ fn background(dir: vec3<f32>, vol: vec4<f32>) -> vec3<f32> {
         // behind them, as aerial perspective does: at a clear day's 30 km visibility a cloud
         // 3 degrees up keeps a tenth of its contrast, one 10 degrees up half.
         if g.cloud_vol.x > 0.5 {
-            c = (c + stars(dir)) * vol.a + vol.rgb;
+            // The moon's dark side hides the stars behind it.
+            let seen = 1.0 - moon_cover(dir);
+            c = (c + stars(dir) * seen) * vol.a + vol.rgb;
         } else {
             let cl = cloud(dir);
             let through = fog_transmittance(g.camera.y, dir.y, max(1500.0 - g.camera.y, 0.0) / max(dir.y, 0.01));
-            c = mix(c + stars(dir), cl.rgb, cl.a * through);
+            c = mix(c + stars(dir) * (1.0 - moon_cover(dir)), cl.rgb, cl.a * through);
         }
     }
     return c * g.night.w;
@@ -321,14 +325,17 @@ fn background(dir: vec3<f32>, vol: vec4<f32>) -> vec3<f32> {
 // night's extinction). Each spreads its illuminance over a cone one pixel wide, so it keeps
 // its brightness at every resolution and field of view. They are always there: the day sky
 // and the exposure hide them as a real sky does, the first ones show in nautical twilight.
-// shortcut: the star field does not turn with the sidereal time; fixed to the world axes.
+// The field's frame is the world's unless a host turns it with the sidereal time
+// (`Renderer::set_stars`, g.star_rot), and scales its brightness (g.stars.x); the extinction
+// is by the world's horizon. They light nothing: 0.0003 lux in all.
 fn stars(dir: vec3<f32>) -> vec3<f32> {
     if dir.y <= 0.0 || u32(g.sky.x + 0.5) == 2u {
         return vec3<f32>(0.0);
     }
+    let field = turned(g.star_rot, dir);
     let cells = vec2<f32>(128.0, 32.0);
-    let azimuth = atan2(dir.z, dir.x) / (2.0 * PI) + 0.5;
-    let uv = vec2<f32>(azimuth, dir.y) * cells;
+    let azimuth = atan2(field.z, field.x) / (2.0 * PI) + 0.5;
+    let uv = vec2<f32>(azimuth, field.y) * cells;
     // Angular size of one pixel (rad).
     let pixel = 2.0 / (abs(g.proj[1][1]) * g.viewport.y);
     var sum = vec3<f32>(0.0);
@@ -345,20 +352,113 @@ fn stars(dir: vec3<f32>) -> vec3<f32> {
             let y = at.y;
             let r = sqrt(max(1.0 - y * y, 0.0));
             let star = vec3<f32>(r * cos(a), y, r * sin(a));
-            let d = acos(clamp(dot(dir, star), -1.0, 1.0)) / pixel;
-            if d >= 1.0 {
+            let away = acos(clamp(dot(field, star), -1.0, 1.0)) / pixel;
+            if away >= 1.0 {
                 continue;
             }
+            // The star's elevation in the world (the field's, turned back): its air mass.
+            let elevation = turned(vec4<f32>(-g.star_rot.xyz, g.star_rot.w), star).y;
             let u = max(hash2(wrapped + vec2<i32>(17, 513)), 1e-4);
-            let magnitude = 6.0 + 2.0 * log(u) / log(10.0) + 0.25 / max(y, 0.03);
+            let magnitude = 6.0 + 2.0 * log(u) / log(10.0) + 0.25 / max(elevation, 0.03);
             let lux = 2.54e-6 * pow(10.0, -0.4 * magnitude);
             // A cone of radius one pixel holding `lux`: peak 3 E / (pi r^2).
-            let peak = 3.0 * lux / (PI * pixel * pixel) * (1.0 - d);
+            let peak = 3.0 * lux / (PI * pixel * pixel) * (1.0 - away);
             let tint = mix(vec3<f32>(1.0, 0.82, 0.66), vec3<f32>(0.8, 0.88, 1.0), hash2(wrapped + vec2<i32>(7, 1001)));
             sum += tint * peak;
         }
     }
-    return sum * 0.001;
+    return sum * 0.001 * g.stars.x;
+}
+
+// A direction turned by the quaternion q (xyz the axis' sine, w the cosine): the identity
+// gives it back exactly (the star field's frame as drawn).
+fn turned(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    if all(q == vec4<f32>(0.0, 0.0, 0.0, 1.0)) {
+        return v;
+    }
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+// ---- the moon ---------------------------------------------------------------
+
+// The sine of the angle between two unit directions. The moon's angles are small (its radius
+// is a quarter of a degree, 4.5e-3 rad), and for them the sine stands for the angle itself, to
+// 3e-6; so all of the moon's angles are their sines, here and in the globals. A cosine of
+// such an angle is no use: it lies within 1.4e-5 of 1, where a 32-bit float resolves 6e-8 and
+// a GPU's cos and acos of it far less (on Intel's the disc vanished: cos(radius) came out at
+// 1, and every pixel was sent off the disc).
+fn sine_between(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return length(cross(a, b));
+}
+
+// The share of a pixel covered by a disc whose centre lies `away` from the pixel's direction
+// and whose radius is `r` (both the sines of their angles), seen with a square pixel `pixel`
+// wide (rad): the pixel as a disc of its own area (radius pixel / sqrt(pi)) and the area where
+// the two overlap (the lens) over the pixel's. A disc wider than a pixel is sharp to within a
+// pixel, a smaller one is spread over the pixels it touches with all of its light kept: the
+// moon neither flickers nor vanishes at a small render size (the sun's disc, always wider, has
+// a fixed soft edge).
+fn disc_coverage(away: f32, r: f32, pixel: f32) -> f32 {
+    let b = pixel * 0.56419;
+    let d = min(away, r + b);
+    if d <= abs(r - b) {
+        return min(1.0, r * r / (b * b));
+    }
+    let x = (d * d + r * r - b * b) / (2.0 * d * r);
+    let y = (d * d + b * b - r * r) / (2.0 * d * b);
+    let lens = r * r * acos(clamp(x, -1.0, 1.0)) + b * b * acos(clamp(y, -1.0, 1.0))
+        - 0.5 * sqrt(max((-d + r + b) * (d + r - b) * (d - r + b) * (d + r + b), 0.0));
+    return clamp(lens / (PI * b * b), 0.0, 1.0);
+}
+
+// The angular size of one pixel (rad).
+fn pixel_angle() -> f32 {
+    return 2.0 / (abs(g.proj[1][1]) * g.viewport.y);
+}
+
+// The share of the moon's disc over a direction (0 without a moon, and well off the disc,
+// where no pixel's reach meets it): what it hides of the sky.
+fn moon_cover(dir: vec3<f32>) -> f32 {
+    if g.moon_light.w <= 0.0 {
+        return 0.0;
+    }
+    let away = sine_between(dir, g.moon_dir.xyz);
+    if away > g.moon_dir.w + 2.0 * pixel_angle() {
+        return 0.0;
+    }
+    return disc_coverage(away, g.moon_dir.w, pixel_angle());
+}
+
+// The moon's disc towards `dir` (pre-exposed radiance): nothing off it. On it the lit part at
+// the disc's luminance (g.moon_light.w, the illuminance over the lit share of the disc), the
+// rest dark. The phase: a sphere lit from the sun's side. In the disc's coordinates `p` (the
+// direction's offset from the moon's centre in disc radii; a point of the visible hemisphere is
+// (p, z) with z = sqrt(1 - |p|^2) towards the viewer), the sun lies towards (s sin a, 0, cos a)
+// with s the sun's place in the sky projected on the disc's plane and a the phase angle (cos a
+// = 2k - 1 for the lit fraction k): a point is lit when x sin a + z cos a > 0. So the full
+// moon (a = 0) is lit all over, the quarter (a = 90 degrees) on the sun's side, and the new
+// moon never. The sun's side comes from the CPU (g.moon_side): the sun's direction is not in
+// these globals when the moon is the light (g.sun_dir is then the moon's own). A disc a few
+// pixels across draws its phase where the pixel lies; a smaller one, which cannot resolve it,
+// the lit share of its whole area.
+fn moon_disc(dir: vec3<f32>) -> vec3<f32> {
+    let m = g.moon_dir.xyz;
+    // The disc's radius and the pixel's distance from its centre, as sines (sine_between).
+    let sin_r = g.moon_dir.w;
+    let away = sine_between(dir, m);
+    if away > sin_r + 2.0 * pixel_angle() {
+        return vec3<f32>(0.0);
+    }
+    let cover = disc_coverage(away, sin_r, pixel_angle());
+    if cover <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let p = (dir - m * dot(dir, m)) / sin_r;
+    let z = sqrt(max(1.0 - dot(p, p), 0.0));
+    let lit_at = smoothstep(0.0, clamp(pixel_angle() / sin_r, 0.01, 1.0), dot(p, g.moon_side.xyz) * g.moon_phase.y + z * g.moon_phase.x);
+    let k = 0.5 * (1.0 + g.moon_phase.x);
+    return g.moon_light.rgb * g.moon_light.w * mix(k, lit_at, smoothstep(1.5, 4.0, sin_r / pixel_angle())) * cover;
 }
 
 struct SkyOut {
@@ -396,6 +496,11 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         behind = 1.0 - vol.a;
     }
     color += tint * g.sun_dir.w * edge * mix(0.6, 1.0, smoothstep(g.sun_light.w, 1.0, cos_sun)) * (1.0 - behind);
+    // The moon: its disc with its phase, behind the same clouds (the moon is the light when the
+    // sun is down, and then the sun's disc above is not drawn: g.sun_dir.w is 0).
+    if g.moon_light.w > 0.0 {
+        color += moon_disc(dir) * (1.0 - behind);
+    }
     // Haze to infinity below the horizon, and above it over a band that grows with the haze:
     // the sky models already carry clear air's scattering, so on a clear day (0.13 / km) the
     // band is under a degree and the horizon stays a line, while a hazy day (2.5 / km and up)
