@@ -8399,7 +8399,8 @@ impl Renderer {
                 let lit_share = m.illuminated.clamp(0.02, 1.0);
                 let disc = (m.illuminance_lux / (lit_share * solid_angle) * exposure).min(64.0);
                 (
-                    m.direction.extend(sky::MOON_DISC_RADIUS).to_array(),
+                    // Its radius as its sine: the moon's small angles are sines on the GPU.
+                    m.direction.extend(sky::MOON_DISC_RADIUS.sin()).to_array(),
                     sun.color.extend(disc).to_array(),
                 )
             }

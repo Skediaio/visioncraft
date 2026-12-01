@@ -382,15 +382,26 @@ fn turned(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 
 // ---- the moon ---------------------------------------------------------------
 
-// The share of a pixel covered by a disc of angular radius `r` whose centre lies `angle` away
-// (rad), seen with a square pixel `pixel` wide: the pixel as a disc of its own area (radius
-// pixel / sqrt(pi)) and the area where the two overlap (the lens) over the pixel's. A disc
-// wider than a pixel is sharp to within a pixel, a smaller one is spread over the pixels it
-// touches with all of its light kept: the moon neither flickers nor vanishes at a small
-// render size (the sun's disc, always wider, has a fixed soft edge).
-fn disc_coverage(angle: f32, r: f32, pixel: f32) -> f32 {
+// The sine of the angle between two unit directions. The moon's angles are small (its radius
+// is a quarter of a degree, 4.5e-3 rad), and for them the sine stands for the angle itself, to
+// 3e-6; so all of the moon's angles are their sines, here and in the globals. A cosine of
+// such an angle is no use: it lies within 1.4e-5 of 1, where a 32-bit float resolves 6e-8 and
+// a GPU's cos and acos of it far less (on Intel's the disc vanished: cos(radius) came out at
+// 1, and every pixel was sent off the disc).
+fn sine_between(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return length(cross(a, b));
+}
+
+// The share of a pixel covered by a disc whose centre lies `away` from the pixel's direction
+// and whose radius is `r` (both the sines of their angles), seen with a square pixel `pixel`
+// wide (rad): the pixel as a disc of its own area (radius pixel / sqrt(pi)) and the area where
+// the two overlap (the lens) over the pixel's. A disc wider than a pixel is sharp to within a
+// pixel, a smaller one is spread over the pixels it touches with all of its light kept: the
+// moon neither flickers nor vanishes at a small render size (the sun's disc, always wider, has
+// a fixed soft edge).
+fn disc_coverage(away: f32, r: f32, pixel: f32) -> f32 {
     let b = pixel * 0.56419;
-    let d = min(angle, r + b);
+    let d = min(away, r + b);
     if d <= abs(r - b) {
         return min(1.0, r * r / (b * b));
     }
@@ -412,11 +423,11 @@ fn moon_cover(dir: vec3<f32>) -> f32 {
     if g.moon_light.w <= 0.0 {
         return 0.0;
     }
-    let cos_d = dot(dir, g.moon_dir.xyz);
-    if cos_d < cos(g.moon_dir.w + 2.0 * pixel_angle()) {
+    let away = sine_between(dir, g.moon_dir.xyz);
+    if away > g.moon_dir.w + 2.0 * pixel_angle() {
         return 0.0;
     }
-    return disc_coverage(acos(clamp(cos_d, -1.0, 1.0)), g.moon_dir.w, pixel_angle());
+    return disc_coverage(away, g.moon_dir.w, pixel_angle());
 }
 
 // The moon's disc towards `dir` (pre-exposed radiance): nothing off it. On it the lit part at
@@ -433,17 +444,17 @@ fn moon_cover(dir: vec3<f32>) -> f32 {
 // the lit share of its whole area.
 fn moon_disc(dir: vec3<f32>) -> vec3<f32> {
     let m = g.moon_dir.xyz;
-    let cos_d = dot(dir, m);
-    let r = g.moon_dir.w;
-    if cos_d < cos(r + 2.0 * pixel_angle()) {
+    // The disc's radius and the pixel's distance from its centre, as sines (sine_between).
+    let sin_r = g.moon_dir.w;
+    let away = sine_between(dir, m);
+    if away > sin_r + 2.0 * pixel_angle() {
         return vec3<f32>(0.0);
     }
-    let cover = disc_coverage(acos(clamp(cos_d, -1.0, 1.0)), r, pixel_angle());
+    let cover = disc_coverage(away, sin_r, pixel_angle());
     if cover <= 0.0 {
         return vec3<f32>(0.0);
     }
-    let sin_r = sin(r);
-    let p = (dir - m * cos_d) / sin_r;
+    let p = (dir - m * dot(dir, m)) / sin_r;
     let z = sqrt(max(1.0 - dot(p, p), 0.0));
     let lit_at = smoothstep(0.0, clamp(pixel_angle() / sin_r, 0.01, 1.0), dot(p, g.moon_side.xyz) * g.moon_phase.y + z * g.moon_phase.x);
     let k = 0.5 * (1.0 + g.moon_phase.x);
