@@ -28,15 +28,21 @@ pub struct Face {
     pub name: String,
     /// Index into `bodies`.
     pub body: u32,
+    /// Linear RGBA, when the source gives this face a colour of its own: in 3DCraft a face given
+    /// a colour, or one that came into its body from a coloured tool body. A face without one is
+    /// shown in its body's colour ([`Body::color`]).
+    pub color: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Body {
-    /// The id of the feature that made the body, e.g. `F2`. For an OBJ: the group's name.
+    /// The id of the feature that made the body, e.g. `F2`. For an OBJ: the group's name. For a
+    /// placed assembly: the id the engine gives the placed instance.
     pub id: String,
-    /// That feature's name in the history, e.g. `Plate`.
+    /// That feature's name in the history, e.g. `Plate`. For an assembly: the instance's name.
     pub name: String,
-    /// Linear RGBA, when the source gives the body a colour.
+    /// Linear RGBA, when the source gives the body a colour: in 3DCraft the body's own look by
+    /// its rule (given by the feature that made it, or inherited from the body it was made from).
     pub color: Option<[f32; 4]>,
     /// This body's triangles are `model.triangles[triangles]`.
     pub triangles: Range<u32>,
@@ -50,8 +56,9 @@ pub enum ImportError {
     Format(String),
     /// Not a readable OBJ file.
     Obj(String),
-    /// A `.3dcraftasm` assembly; only parts are read.
-    Assembly,
+    /// 3DCraft's engine could not open the file or export it (`engine`): a part it cannot mesh,
+    /// an assembly whose sources cannot be read or whose mates cannot be solved.
+    Engine(String),
     /// A face without a persistent name (3dcraft names every face it builds; this means it did not).
     UnnamedFace { body: String, face: usize },
 }
@@ -61,7 +68,7 @@ impl fmt::Display for ImportError {
         match self {
             Self::Format(reason) => write!(f, "not a readable .3dcraft file: {reason}"),
             Self::Obj(reason) => write!(f, "not a readable OBJ file: {reason}"),
-            Self::Assembly => f.write_str("an assembly cannot be read, only a part"),
+            Self::Engine(why) => write!(f, "3DCraft's engine could not read it: {why}"),
             Self::UnnamedFace { body, face } => write!(f, "face {face} of body {body} has no name"),
         }
     }
@@ -111,7 +118,8 @@ impl fmt::Display for ModelCodecError {
 
 impl std::error::Error for ModelCodecError {}
 
-const MAGIC: &[u8; 4] = b"VCM1";
+/// `VCM1`: before faces had a colour of their own (v25); such a blob is refused by its header.
+const MAGIC: &[u8; 4] = b"VCM2";
 
 struct Reader<'a>(&'a [u8]);
 
@@ -172,10 +180,18 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend(s.as_bytes());
 }
 
+/// A colour with a flag: a byte saying whether there is one, then its four floats.
+fn put_color(out: &mut Vec<u8>, color: Option<[f32; 4]>) {
+    out.push(u8::from(color.is_some()));
+    for c in color.unwrap_or([0.0; 4]) {
+        out.extend(c.to_le_bytes());
+    }
+}
+
 impl ImportedModel {
-    /// The model as bytes: `VCM1`, the counts, then positions, normals, triangles and per-triangle
-    /// faces as little-endian arrays, then faces, bodies and warnings. About 24 bytes per vertex
-    /// and 16 per triangle; no compression, so a worker can hand it over cheaply.
+    /// The model as bytes: `VCM2`, the counts, then positions, normals, triangles and per-triangle
+    /// faces as little-endian arrays, then faces, bodies and warnings. About 24 bytes per vertex,
+    /// 16 per triangle and 29 per face; no compression, so a worker can hand it over cheaply.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             64 + self.positions.len() * 24 + self.triangles.len() * 16 + self.faces.len() * 32,
@@ -194,15 +210,13 @@ impl ImportedModel {
         for f in &self.faces {
             put_str(&mut out, &f.name);
             put_u32(&mut out, f.body);
+            put_color(&mut out, f.color);
         }
         put_u32(&mut out, self.bodies.len() as u32);
         for b in &self.bodies {
             put_str(&mut out, &b.id);
             put_str(&mut out, &b.name);
-            out.push(u8::from(b.color.is_some()));
-            for c in b.color.unwrap_or([0.0; 4]) {
-                out.extend(c.to_le_bytes());
-            }
+            put_color(&mut out, b.color);
             put_u32(&mut out, b.triangles.start);
             put_u32(&mut out, b.triangles.end);
             for c in b.bounds.iter().flatten() {
@@ -234,27 +248,26 @@ impl ImportedModel {
         let triangle_faces = (0..triangles)
             .map(|_| r.u32())
             .collect::<Result<Vec<_>, _>>()?;
-        let face_count = r.count(8)?;
+        let face_count = r.count(25)?;
         let faces = (0..face_count)
             .map(|_| {
-                Ok(Face {
-                    name: r.string()?,
-                    body: r.u32()?,
-                })
+                let name = r.string()?;
+                let body = r.u32()?;
+                let color = read_color(&mut r)?;
+                Ok(Face { name, body, color })
             })
             .collect::<Result<Vec<_>, ModelCodecError>>()?;
         let body_count = r.count(1)?;
         let mut bodies = Vec::with_capacity(body_count);
         for _ in 0..body_count {
             let (id, name) = (r.string()?, r.string()?);
-            let has_color = r.take(1)?[0] == 1;
-            let color = r.floats::<4>(1)?[0];
+            let color = read_color(&mut r)?;
             let (start, end) = (r.u32()?, r.u32()?);
             let b = r.floats::<3>(2)?;
             bodies.push(Body {
                 id,
                 name,
-                color: has_color.then_some(color),
+                color,
                 triangles: start..end,
                 bounds: [b[0], b[1]],
             });
@@ -296,6 +309,17 @@ impl ImportedModel {
             return Err(bad("an index points outside its list"));
         }
         Ok(model)
+    }
+}
+
+/// What [`put_color`] wrote. The flag must be 0 or 1.
+fn read_color(r: &mut Reader<'_>) -> Result<Option<[f32; 4]>, ModelCodecError> {
+    let flag = r.take(1)?[0];
+    let color = r.floats::<4>(1)?[0];
+    match flag {
+        0 => Ok(None),
+        1 => Ok(Some(color)),
+        _ => Err(ModelCodecError("a colour flag is not 0 or 1".into())),
     }
 }
 
@@ -361,6 +385,7 @@ mod tests {
         m.faces.push(Face {
             name: "F1:top".into(),
             body: 0,
+            color: Some([0.1, 0.2, 0.3, 1.0]),
         });
         let end = m.triangles.len() as u32;
         let body = Body::new(
@@ -400,6 +425,15 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_from_before_faces_had_colours_is_refused() {
+        // VCM1 (before v25) laid a face out without its colour: read as VCM2 it would take the
+        // next face's name length for the colour flag, so the header refuses it.
+        let old = [b"VCM1".as_slice(), &grid(3).to_bytes()[4..]].concat();
+        let err = ImportedModel::from_bytes(&old).unwrap_err();
+        assert_eq!(err.to_string(), "not a model: wrong header");
+    }
+
+    #[test]
     fn damaged_bytes_are_refused() {
         let bytes = grid(3).to_bytes();
         assert!(ImportedModel::from_bytes(&bytes[..bytes.len() - 3]).is_err());
@@ -413,5 +447,12 @@ mod tests {
         let mut huge = bytes;
         huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(ImportedModel::from_bytes(&huge).is_err());
+        // A colour flag that is neither 0 nor 1: the first face's.
+        let m = grid(3);
+        let at = 4 + 8 + m.positions.len() * 24 + m.triangles.len() * 16 + 4 + 4 + 6 + 4;
+        let mut flagged = m.to_bytes();
+        assert_eq!(flagged[at], 1);
+        flagged[at] = 2;
+        assert!(ImportedModel::from_bytes(&flagged).is_err());
     }
 }

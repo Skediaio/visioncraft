@@ -650,6 +650,7 @@ mod tests {
             faces: vec![Face {
                 name: "S1:side(2)".into(),
                 body: 0,
+                color: None,
             }],
             bodies: vec![Body {
                 id: "S1".into(),

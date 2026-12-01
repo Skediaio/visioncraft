@@ -408,9 +408,11 @@ mod native {
             .map(str::to_lowercase)
             .as_deref()
         {
-            Some("3dcraft") => Ok(ModelKind::Craft3d),
+            Some("3dcraft" | "3dcraftasm") => Ok(ModelKind::Craft3d),
             Some("obj") => Ok(ModelKind::Obj),
-            _ => Err(format!("`{path}` is neither .3dcraft nor .obj")),
+            _ => Err(format!(
+                "`{path}` is neither .3dcraft, .3dcraftasm nor .obj"
+            )),
         }
     }
 

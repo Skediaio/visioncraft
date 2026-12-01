@@ -687,6 +687,7 @@ mod tests {
             faces: vec![Face {
                 name: "top".into(),
                 body: 0,
+                color: None,
             }],
             bodies: Vec::new(),
             edge: Vec::new(),

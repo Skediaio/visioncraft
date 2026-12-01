@@ -50,6 +50,12 @@ nothing here is a promise of a date.
 
 ## In progress
 
+- **v25 `.3dcraft` colours and assemblies (2026-12-01):** a part's faces get the colours
+  3DCraft's own rule gives them (a body keeps its source body's colour through cuts, fillets and
+  patterns; a face can have a colour of its own, or keep the colour of the coloured body it came
+  from), read from an in-memory craft3d-engine glTF export while our own finer per-body meshing
+  stays. `.3dcraftasm` assemblies open too, with their parts placed, through the same engine
+  export (retried once without the angle criterion when a part fails with it).
 - **Denser borders:** `planting.add_border {outline | area, style: cottage | prairie | shade | dry,
   front | facing, height_range, species, closure, drift_m, seed}` plants a layered perennial
   border from a curated species list per style (all built-in species with growth data): short at
