@@ -265,6 +265,7 @@ fn glb_slots(glb: &Glb) -> Vec<(usize, bool)> {
             m.base_image.map(|b| (b, true)),
             m.normal_image.map(|n| (n, false)),
             m.orm_image.map(|o| (o, false)),
+            m.occlusion_image.map(|o| (o, false)),
         ]
         .into_iter()
         .flatten()
@@ -305,6 +306,12 @@ fn model_material(
     m.base_color_map = tex(gm.base_image, true);
     m.normal_map = tex(gm.normal_image, false);
     m.orm_map = tex(gm.orm_image, false);
+    m.occlusion_map = tex(gm.occlusion_image, false);
+    // glTF's occlusion: the packed map's red only where the file says so, with the strength;
+    // `normalTexture.scale` is the normal map's strength.
+    m.orm_ao = gm.orm_ao;
+    m.occlusion_strength = gm.occlusion_strength;
+    m.relief = gm.normal_scale;
     m.emissive = gm.emissive;
     m.emissive_strength = gm.emissive_strength;
     match gm.alpha {
@@ -1510,6 +1517,97 @@ mod tests {
         assert!(emitter_luminance(800.0) > emitter_luminance(100.0));
         assert_eq!(emitter_luminance(0.0), 500.0);
         assert_eq!(emitter_luminance(1e9), 30_000.0);
+    }
+
+    /// The pictures a model uploads: a glTF `occlusionTexture` on an image of its own is one of
+    /// them, or it could never be bound to the occlusion slot.
+    #[test]
+    fn a_separate_occlusion_picture_is_uploaded() {
+        let glb = Glb {
+            images: vec![Vec::new(); 4],
+            materials: vec![GlbMaterial {
+                base_image: Some(0),
+                normal_image: Some(1),
+                orm_image: Some(2),
+                orm_ao: false,
+                occlusion_image: Some(3),
+                ..Default::default()
+            }],
+            prims: vec![crate::gltf_load::Prim {
+                material: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // (picture, sRGB)
+        assert_eq!(
+            glb_slots(&glb),
+            vec![(0, true), (1, false), (2, false), (3, false)]
+        );
+    }
+
+    /// What a glTF material's occlusion becomes in the renderer: the packed map's red channel
+    /// only where the file's `occlusionTexture` is that image, otherwise that image in the
+    /// occlusion slot; the strength and `normalTexture.scale` go along.
+    #[test]
+    fn a_gltf_material_shades_with_its_own_occlusion_and_normal_scale() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let tex = |image: Option<usize>, srgb: bool| {
+            asked.borrow_mut().push((image, srgb));
+            None
+        };
+        let separate = GlbMaterial {
+            base_image: Some(0),
+            normal_image: Some(1),
+            orm_image: Some(2),
+            orm_ao: false,
+            occlusion_image: Some(3),
+            occlusion_strength: 0.8,
+            normal_scale: 0.5,
+            ..Default::default()
+        };
+        let m = model_material(&separate, &tex);
+        // (picture, sRGB) per slot, in the slots' order: base colour, normal, ORM, occlusion.
+        assert_eq!(
+            *asked.borrow(),
+            vec![
+                (Some(0), true),
+                (Some(1), false),
+                (Some(2), false),
+                (Some(3), false)
+            ]
+        );
+        assert!(!m.orm_ao, "glTF's metallic-roughness red is undefined");
+        assert_eq!(m.occlusion_strength, 0.8);
+        assert_eq!(
+            m.relief, 0.5,
+            "normalTexture.scale is the normal map's strength"
+        );
+        asked.borrow_mut().clear();
+        let shared = GlbMaterial {
+            base_image: Some(0),
+            orm_image: Some(1),
+            orm_ao: true,
+            occlusion_strength: 0.6,
+            ..Default::default()
+        };
+        let m = model_material(&shared, &tex);
+        assert_eq!(
+            *asked.borrow(),
+            vec![
+                (Some(0), true),
+                (None, false),
+                (Some(1), false),
+                (None, false)
+            ],
+            "one packed sample, no occlusion slot"
+        );
+        assert!(m.orm_ao);
+        assert_eq!(m.occlusion_strength, 0.6);
+        assert_eq!(m.relief, 1.0, "no normalTexture.scale: as authored");
+        // The material of a primitive without one: no map, so nothing is read, all as authored.
+        let m = model_material(&GlbMaterial::default(), &tex);
+        assert!(!m.orm_ao && m.occlusion_strength == 1.0 && m.relief == 1.0);
     }
 
     #[test]
