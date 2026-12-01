@@ -28,15 +28,21 @@ pub struct Face {
     pub name: String,
     /// Index into `bodies`.
     pub body: u32,
+    /// Linear RGBA, when the source gives this face a colour of its own: in 3DCraft a face given
+    /// a colour, or one that came into its body from a coloured tool body. A face without one is
+    /// shown in its body's colour ([`Body::color`]).
+    pub color: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Body {
-    /// The id of the feature that made the body, e.g. `F2`. For an OBJ: the group's name.
+    /// The id of the feature that made the body, e.g. `F2`. For an OBJ: the group's name. For a
+    /// placed assembly: the id the engine gives the placed instance.
     pub id: String,
-    /// That feature's name in the history, e.g. `Plate`.
+    /// That feature's name in the history, e.g. `Plate`. For an assembly: the instance's name.
     pub name: String,
-    /// Linear RGBA, when the source gives the body a colour.
+    /// Linear RGBA, when the source gives the body a colour: in 3DCraft the body's own look by
+    /// its rule (given by the feature that made it, or inherited from the body it was made from).
     pub color: Option<[f32; 4]>,
     /// This body's triangles are `model.triangles[triangles]`.
     pub triangles: Range<u32>,
@@ -240,6 +246,7 @@ impl ImportedModel {
                 Ok(Face {
                     name: r.string()?,
                     body: r.u32()?,
+                    color: None,
                 })
             })
             .collect::<Result<Vec<_>, ModelCodecError>>()?;
@@ -361,6 +368,7 @@ mod tests {
         m.faces.push(Face {
             name: "F1:top".into(),
             body: 0,
+            color: Some([0.1, 0.2, 0.3, 1.0]),
         });
         let end = m.triangles.len() as u32;
         let body = Body::new(
@@ -400,6 +408,15 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_from_before_faces_had_colours_is_refused() {
+        // VCM1 (before v25) laid a face out without its colour: read as VCM2 it would take the
+        // next face's name length for the colour flag, so the header refuses it.
+        let old = [b"VCM1".as_slice(), &grid(3).to_bytes()[4..]].concat();
+        let err = ImportedModel::from_bytes(&old).unwrap_err();
+        assert_eq!(err.to_string(), "not a model: wrong header");
+    }
+
+    #[test]
     fn damaged_bytes_are_refused() {
         let bytes = grid(3).to_bytes();
         assert!(ImportedModel::from_bytes(&bytes[..bytes.len() - 3]).is_err());
@@ -413,5 +430,12 @@ mod tests {
         let mut huge = bytes;
         huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(ImportedModel::from_bytes(&huge).is_err());
+        // A colour flag that is neither 0 nor 1: the first face's.
+        let m = grid(3);
+        let at = 4 + 8 + m.positions.len() * 24 + m.triangles.len() * 16 + 4 + 4 + 6 + 4;
+        let mut flagged = m.to_bytes();
+        assert_eq!(flagged[at], 1);
+        flagged[at] = 2;
+        assert!(ImportedModel::from_bytes(&flagged).is_err());
     }
 }

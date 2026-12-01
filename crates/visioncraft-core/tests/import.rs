@@ -10,12 +10,22 @@
 //! z = 20 mm, and the side x = 0 moved in by 2 mm. "Upper" is a kept copy of it, cut below
 //! z = 6 mm. In closed form: Roof 38 x (30 x 12 + 30 x 8 / 2) = 18 240 mm3, Upper
 //! 18 240 - 38 x 30 x 6 = 11 400 mm3.
+//!
+//! `tests/data/hydraulic-cylinder.3dcraft`, `flat-pack-bookcase.3dcraft` and `toggle-clamp.3dcraftasm`:
+//! 3DCraft's published examples, copied unchanged from `docs/examples/published/` of
+//! github.com/johancoppens/3dcraft at tag v0.3.0 (Johan Coppens; `ATTRIBUTION.md` has their
+//! licences and sources). The first two are parts with colours a body inherits and faces with
+//! colours of their own; the third is an assembly whose parts are placed by its mates.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use visioncraft_core::{ImportedModel, import_3dcraft, import_obj};
 
 const PLATE: &[u8] = include_bytes!("data/plate.3dcraft");
 const PLANE_CUT_HOUSE: &[u8] = include_bytes!("data/plane-cut-house.3dcraft");
+const HYDRAULIC_CYLINDER: &[u8] = include_bytes!("data/hydraulic-cylinder.3dcraft");
+const FLAT_PACK_BOOKCASE: &[u8] = include_bytes!("data/flat-pack-bookcase.3dcraft");
+const TOGGLE_CLAMP: &[u8] = include_bytes!("data/toggle-clamp.3dcraftasm");
+const VILLA: &[u8] = include_bytes!("../src/examples/villa.3dcraft");
 
 fn bbox(model: &ImportedModel) -> ([f32; 3], [f32; 3]) {
     let mut lo = [f32::MAX; 3];
@@ -274,4 +284,240 @@ fn ship_propeller_imports_or_is_reported() {
     );
     assert!(!m.bodies.is_empty() || !m.warnings.is_empty());
     assert_eq!(m.triangle_faces.len(), m.triangles.len());
+}
+
+// ---- colours per 3DCraft's rule, and assemblies, through its engine ----
+
+/// A byte of an sRGB colour as linear light, as glTF's `baseColorFactor` and our colours are.
+fn linear(byte: u8) -> f32 {
+    let c = f32::from(byte) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Whether a material is the engine's default one (`plain`, linear).
+fn is_default(c: [f32; 4], plain: [f32; 3]) -> bool {
+    (0..3).all(|k| (c[k] - plain[k]).abs() < 1e-5)
+}
+
+/// The `extras` of a glTF object, as JSON.
+fn extras(e: &gltf::json::Extras) -> serde_json::Value {
+    e.as_ref()
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+type Colour = Option<[f32; 4]>;
+
+/// What 3DCraft's own engine says of the colours of `bytes`, read here independently of the
+/// import: its `file.export` to glTF (a primitive per face name) in a session in memory, at the
+/// coarse tolerance the import asks for (the largest body's diagonal over 50: the mesh is thrown
+/// away, only the colours matter). Per (feature id, face name) the colour of the primitive's
+/// material, `None` for the engine's default material (a face without a colour); and per feature
+/// id the body's colour by the import's rule: `None` where any of its primitives has the default
+/// material, else the colour most of its face names share.
+fn engine_colours(
+    name: &str,
+    bytes: &[u8],
+) -> (BTreeMap<(String, String), Colour>, BTreeMap<String, Colour>) {
+    let doc = craft3d_format::from_bytes(bytes).unwrap();
+    let largest = craft3d_regen::regenerate(&doc)
+        .bodies()
+        .filter_map(|(_, b)| b.bbox().ok())
+        .map(|b| b.diagonal())
+        .fold(0.0, f64::max);
+    let mut session = craft3d_engine::Session::new(craft3d_engine::Workspace::memory());
+    session.open_bytes(name, bytes).unwrap();
+    session
+        .execute(
+            "file.export",
+            &serde_json::json!({"path": "colours.glb", "primitives": "faces", "tolerance": largest / 50.0}),
+        )
+        .unwrap();
+    let glb = session.take_file("colours.glb").unwrap();
+    let gltf = gltf::Gltf::from_slice(&glb).unwrap();
+    let plain = craft3d_render::RenderParams::default().color.map(linear);
+    let materials: Vec<Colour> = gltf
+        .document
+        .materials()
+        .map(|m| {
+            let c = m.pbr_metallic_roughness().base_color_factor();
+            (!is_default(c, plain)).then_some(c)
+        })
+        .collect();
+    let mut faces = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for node in gltf.document.nodes() {
+        let feature = extras(node.extras())["feature"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let Some(mesh) = node.mesh() else {
+            continue;
+        };
+        let mut groups: Vec<Colour> = Vec::new();
+        for p in mesh.primitives() {
+            let face = extras(p.extras())["face"].as_str().unwrap().to_string();
+            let c = p
+                .material()
+                .index()
+                .and_then(|i| materials.get(i))
+                .copied()
+                .flatten();
+            faces.entry((feature.clone(), face)).or_insert(c);
+            groups.push(c);
+        }
+        let body = if groups.contains(&None) {
+            None
+        } else {
+            // The colour most primitives share; the first met among equals.
+            let count = |c: [f32; 4]| groups.iter().filter(|g| **g == Some(c)).count();
+            let mut best: Option<([f32; 4], usize)> = None;
+            for c in groups.iter().flatten() {
+                let n = count(*c);
+                if best.is_none_or(|(_, m)| n > m) {
+                    best = Some((*c, n));
+                }
+            }
+            best.map(|(c, _)| c)
+        };
+        bodies.insert(feature, body);
+    }
+    (faces, bodies)
+}
+
+/// The colour of the feature that made each body, as the import gave it before the engine's rule
+/// (a fixed or evaluable body colour; one that does not evaluate is left unset).
+fn own_colours(bytes: &[u8]) -> BTreeMap<String, Colour> {
+    let doc = craft3d_format::from_bytes(bytes).unwrap();
+    doc.features
+        .iter()
+        .map(|f| {
+            let own = doc
+                .body_properties(f.id)
+                .and_then(|p| p.appearance.as_ref())
+                .and_then(|a| a.resolve(None).ok())
+                .map(|a| {
+                    let [r, g, b] = a.color.map(linear);
+                    [r, g, b, 1.0]
+                });
+            (f.id.to_string(), own)
+        })
+        .collect()
+}
+
+/// Two colours as good as the same: the engine's come out of its own pow in 64 bits, ours of
+/// `linear` in 32, so the seventh digit may differ.
+fn same(a: Colour, b: Colour) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (0..4).all(|k| (a[k] - b[k]).abs() < 1e-5),
+        _ => false,
+    }
+}
+
+/// Every face of the imported model has the colour the engine gives it (its own, else its
+/// body's), and at least one face has a colour other than the one the feature that made its
+/// body gives: a colour inherited from the body it was made from, or a face's own.
+fn assert_colours_follow_the_engine(name: &str, bytes: &[u8]) {
+    let model = import_3dcraft(bytes).unwrap();
+    let (engine_faces, engine_bodies) = engine_colours(name, bytes);
+    let own = own_colours(bytes);
+    let colour_of = |f: &visioncraft_core::Face| f.color.or(model.bodies[f.body as usize].color);
+    let (mut compared, mut other_than_own) = (0, 0);
+    let mut differing = Vec::new();
+    for f in &model.faces {
+        let body = &model.bodies[f.body as usize];
+        let Some(engine) = engine_faces.get(&(body.id.clone(), f.name.clone())) else {
+            continue;
+        };
+        compared += 1;
+        let engine = engine.or(engine_bodies[&body.id]);
+        if !same(colour_of(f), engine) {
+            differing.push((
+                format!("{} of {} {}", f.name, body.id, body.name),
+                colour_of(f),
+                engine,
+            ));
+        }
+        if !same(colour_of(f), own[&body.id]) {
+            other_than_own += 1;
+        }
+    }
+    eprintln!(
+        "{name}: {compared} faces compared with the engine, {} differ, {other_than_own} coloured other than by their own feature",
+        differing.len()
+    );
+    assert!(compared > 10, "the engine's export names hardly any face");
+    assert!(
+        differing.is_empty(),
+        "{} of {compared} faces have another colour than the engine gives, e.g. {:#?}",
+        differing.len(),
+        &differing[..differing.len().min(3)]
+    );
+    assert!(
+        other_than_own > 0,
+        "no face has a colour but its own feature's: inheritance and face colours are not read"
+    );
+}
+
+#[test]
+fn hydraulic_cylinder_is_coloured_as_3dcraft_colours_it() {
+    assert_colours_follow_the_engine("hydraulic-cylinder.3dcraft", HYDRAULIC_CYLINDER);
+}
+
+#[test]
+fn flat_pack_bookcase_is_coloured_as_3dcraft_colours_it() {
+    assert_colours_follow_the_engine("flat-pack-bookcase.3dcraft", FLAT_PACK_BOOKCASE);
+}
+
+#[test]
+fn the_villa_meshes_as_before() {
+    // origin/main gives 63,710 triangles for the villa at our per-body tolerance (a thousandth of
+    // each body's diagonal); the engine's one tolerance for the whole model would give 16,906.
+    // The colours come from the engine now, the mesh still from us.
+    let model = import_3dcraft(VILLA).unwrap();
+    assert_eq!(model.triangles.len(), 63_710);
+    assert_eq!(model.triangle_faces.len(), model.triangles.len());
+}
+
+#[test]
+fn an_assembly_imports_with_its_parts_placed() {
+    let model = import_3dcraft(TOGGLE_CLAMP).unwrap();
+    eprintln!(
+        "toggle clamp: bodies {} faces {} triangles {} warnings {:?}",
+        model.bodies.len(),
+        model.faces.len(),
+        model.triangles.len(),
+        model.warnings
+    );
+    assert!(model.bodies.len() > 1, "{} bodies", model.bodies.len());
+    assert_eq!(model.triangle_faces.len(), model.triangles.len());
+    assert!(model.faces.iter().all(|f| !f.name.is_empty()));
+    // The parts are placed by the assembly's mates: they do not all sit at the same place.
+    let first = model.bodies[0].bounds;
+    assert!(
+        model.bodies.iter().skip(1).any(|b| b.bounds != first),
+        "every body has the bounds {first:?}"
+    );
+    // Metres and Y up, as the engine writes glTF: a bench clamp of about 20 cm over all.
+    let (lo, hi) = bbox(&model);
+    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    assert!(size.iter().all(|s| *s > 0.01 && *s < 2.0), "{size:?}");
+    assert!(model.normals.iter().all(|n| {
+        let len = n.iter().map(|c| c * c).sum::<f32>();
+        (len - 1.0).abs() < 1e-3
+    }));
+}
+
+#[test]
+fn the_codec_keeps_the_colours_of_faces() {
+    let m = import_3dcraft(HYDRAULIC_CYLINDER).unwrap();
+    assert!(m.faces.iter().any(|f| f.color.is_some()));
+    assert_eq!(ImportedModel::from_bytes(&m.to_bytes()).unwrap(), m);
+    let a = import_3dcraft(TOGGLE_CLAMP).unwrap();
+    assert_eq!(ImportedModel::from_bytes(&a.to_bytes()).unwrap(), a);
 }
