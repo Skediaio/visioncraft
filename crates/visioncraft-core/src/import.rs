@@ -1,3 +1,4 @@
+use crate::engine::Colours;
 use crate::{Body, Face, ImportError, ImportedModel};
 use std::collections::HashMap;
 
@@ -60,6 +61,10 @@ fn mesh_body(body: &craft3d_topo::Body) -> Result<(craft3d_tess::WithinBudget, b
 /// converted from the document's unit to metres. Bodies hidden in the view are left out. A feature
 /// that fails to build, or a body that cannot be meshed, does not fail the import: it is skipped
 /// and named in `warnings`.
+///
+/// Colours are 3DCraft's rule, asked from its engine ([`crate::engine`]): a body keeps the colour
+/// of the body it was made from, a face can have a colour of its own. When the engine cannot
+/// answer, each body has the colour of its own feature alone, and a warning says so.
 pub fn import_3dcraft(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
     let doc = craft3d_format::from_bytes(bytes).map_err(|e| ImportError::Format(e.to_string()))?;
     if doc.is_assembly() {
@@ -82,6 +87,27 @@ pub fn import_3dcraft(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
             }
         }
     }
+    // The colours by 3DCraft's rule come from its engine, which regenerates the same bytes once
+    // more in a session in memory and meshes them coarsely, a fiftieth of the largest body: that
+    // mesh is thrown away, ours below is finer.
+    let largest = regen
+        .bodies()
+        .filter_map(|(_, b)| b.bbox().ok())
+        .map(|b| b.diagonal())
+        .fold(0.0, f64::max);
+    let colours = if largest.is_finite() && largest > 0.0 {
+        match crate::engine::part_colours(bytes, largest) {
+            Ok(c) => c,
+            Err(why) => {
+                model.warnings.push(format!(
+                    "the colours as 3DCraft gives them could not be read ({why}); each body has the colour of its own feature only"
+                ));
+                Colours::default()
+            }
+        }
+    } else {
+        Colours::default()
+    };
     for (id, body) in regen.bodies().filter(|(id, _)| !doc.is_hidden(*id)) {
         let (within, coarsened) = match mesh_body(body) {
             Ok(ok) => ok,
@@ -101,6 +127,7 @@ pub fn import_3dcraft(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
         }
         let mesh = within.mesh;
         let names = regen.feature(id).and_then(|f| f.names.as_ref());
+        let feature = id.to_string();
         let body_index = model.bodies.len() as u32;
         let first_face = model.faces.len() as u32;
         for face in 0..body.faces.len() {
@@ -110,10 +137,13 @@ pub fn import_3dcraft(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
                     body: id.to_string(),
                     face,
                 })?;
+            // A face without a colour of its own (`None` from the engine, or not in its export at
+            // all) is shown in its body's.
+            let color = colours.face(&feature, &name.to_string()).flatten();
             model.faces.push(Face {
                 name: name.to_string(),
                 body: body_index,
-                color: None,
+                color,
             });
         }
 
@@ -151,15 +181,19 @@ pub fn import_3dcraft(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
             }
         }
 
-        // Colour: a fixed or evaluable body colour; one that does not evaluate is left unset.
-        let color = doc
-            .body_properties(id)
-            .and_then(|p| p.appearance.as_ref())
-            .and_then(|a| a.resolve(None).ok())
-            .map(|a| {
-                let [r, g, b] = a.color.map(srgb_to_linear);
-                [r, g, b, 1.0]
-            });
+        // Colour: the body's own look by 3DCraft's rule (the colour most of its faces share,
+        // which a cut or a fillet keeps from the body it was made from), when the engine could
+        // say; else a fixed or evaluable colour of the feature itself, one that does not
+        // evaluate left unset.
+        let color = colours.body(&feature).flatten().or_else(|| {
+            doc.body_properties(id)
+                .and_then(|p| p.appearance.as_ref())
+                .and_then(|a| a.resolve(None).ok())
+                .map(|a| {
+                    let [r, g, b] = a.color.map(srgb_to_linear);
+                    [r, g, b, 1.0]
+                })
+        });
         let triangles = first_triangle..model.triangles.len() as u32;
         let name = doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
         let body = Body::new(&model, (id.to_string(), name), color, triangles);

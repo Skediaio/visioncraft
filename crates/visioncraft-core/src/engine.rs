@@ -1,18 +1,27 @@
 //! 3DCraft's engine (`craft3d-engine`, at the tag `Cargo.toml` pins) through its public commands
-//! only, in a session whose files live in memory: a `.3dcraftasm` assembly with its parts placed.
+//! only, in a session whose files live in memory: the colours of a part's bodies and faces by
+//! 3DCraft's rule, and a `.3dcraftasm` assembly with its parts placed.
 //!
-//! **The export.** `file.export` to glTF, a primitive per face name, is what is read back: every
-//! node is a body (`extras.feature`: the id of the feature that made it), every primitive in it
-//! the triangles of one name of its faces (`extras.face`) with a material whose `baseColorFactor`
-//! is their colour, linear as glTF says. A material in the engine's default colour
-//! (`craft3d_render::RenderParams::default().color`, what its pictures draw a body without a
-//! colour in) means *no colour* here, so a face or a body without one is shown in the app's own
-//! unassigned look, as an OBJ's are. (A look someone gave exactly that grey differs from the
-//! default only in a metallic or roughness a colour here does not carry: it reads as no colour.)
+//! **Colours.** Which colour a body has, and each of its faces, is 3DCraft's rule
+//! (`crates/engine/src/appearance.rs` there, about a thousand lines: a body has the colour of the
+//! feature that made it or, without one, of the body it was made from, and so back; a face that
+//! came into its body from a coloured body keeps that colour; a face can be given a colour of its
+//! own). The module is private and is not ported here: `file.export` to glTF applies it, and the
+//! file is read back. Every node is a body (`extras.feature`: the id of the feature that made it),
+//! every primitive in it the triangles of one name of its faces (`extras.face`) with a material
+//! whose `baseColorFactor` is their colour, linear as glTF says. The mesh of that export is thrown
+//! away, ours is finer ([`crate::import`]), so it is asked for at a coarse tolerance: a fiftieth
+//! of the largest body.
+//!
+//! A material in the engine's default colour (`craft3d_render::RenderParams::default().color`,
+//! what its pictures draw a body without a colour in) means *no colour* here, so a face or a body
+//! without one is shown in the app's own unassigned look, as an OBJ's are. (A look someone gave
+//! exactly that grey differs from the default only in a metallic or roughness a colour here does
+//! not carry: it reads as no colour.)
 //!
 //! **Assemblies.** A `.3dcraftasm` names its instances (parts packed into it or in files beside
 //! it, each with its parameters) and the mates that place them. The engine reads the sources,
-//! solves the mates and places the bodies; the export then holds the placed bodies in metres
+//! solves the mates and places the bodies; the same export then holds the placed bodies in metres
 //! with +Y up, one node per placed body named after its instance, with the face names of its
 //! part. Here that mesh is the model, at one tolerance for all: a thousandth of the largest
 //! part's diagonal, as our own meshing takes a thousandth of each body's, with the engine's
@@ -45,6 +54,32 @@ fn is_plain(color: [f32; 4]) -> bool {
     (0..3).all(|k| (color[k] - plain[k]).abs() < 3e-5)
 }
 
+/// The colours of a part by 3DCraft's rule, as its engine gave them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Colours {
+    /// Per (feature id, face name).
+    faces: HashMap<(String, String), Option<[f32; 4]>>,
+    /// Per feature id.
+    bodies: HashMap<String, Option<[f32; 4]>>,
+}
+
+impl Colours {
+    /// The colour of the face `face` (by persistent name) of the body the feature `feature`
+    /// made: `Some(None)` when the engine draws it in its default material, `None` when its
+    /// export holds no triangle of it (a face of no area at the coarse tolerance).
+    pub(crate) fn face(&self, feature: &str, face: &str) -> Option<Option<[f32; 4]>> {
+        self.faces
+            .get(&(feature.to_string(), face.to_string()))
+            .copied()
+    }
+
+    /// The body's own look by the rule: `Some(None)` for a body without a colour, `None` when the
+    /// export holds nothing of it.
+    pub(crate) fn body(&self, feature: &str) -> Option<Option<[f32; 4]>> {
+        self.bodies.get(feature).copied()
+    }
+}
+
 /// An engine session with the document `name` says it is (`x.3dcraft`, `x.3dcraftasm`: the
 /// extension tells a part from an assembly) open from `bytes`, without a file.
 fn open(name: &str, bytes: &[u8]) -> Result<Session, String> {
@@ -67,6 +102,17 @@ fn export(session: &mut Session, params: &Value) -> Result<(Vec<u8>, Value), Str
     Ok((bytes, out))
 }
 
+/// The colours of the part in `bytes` by 3DCraft's rule, from an export at `largest / 50`
+/// document units (`largest`: the largest body's diagonal). Why it could not be had, when not.
+pub(crate) fn part_colours(bytes: &[u8], largest: f64) -> Result<Colours, String> {
+    let mut session = open("part.3dcraft", bytes)?;
+    let (glb, _) = export(
+        &mut session,
+        &json!({"path": GLB, "primitives": "faces", "tolerance": largest / 50.0}),
+    )?;
+    Ok(colours_of(&read(&glb, false)?))
+}
+
 /// The body's own look from the groups of its node: `None` where any of them is in the default
 /// material (the faces without a colour of their own are drawn in the body's look, so that is
 /// the body's), else the colour most of its face names share, the first met among equals.
@@ -86,6 +132,24 @@ fn body_colour(groups: &[Group]) -> Option<[f32; 4]> {
         }
     }
     best.map(|(color, _)| color)
+}
+
+fn colours_of(glb: &Glb) -> Colours {
+    let mut out = Colours::default();
+    for node in &glb.nodes {
+        if node.groups.is_empty() {
+            continue;
+        }
+        // Two primitives of one face name (its pieces under two looks): the first is taken.
+        for g in &node.groups {
+            out.faces
+                .entry((node.feature.clone(), g.face.clone()))
+                .or_insert(g.color);
+        }
+        out.bodies
+            .insert(node.feature.clone(), body_colour(&node.groups));
+    }
+    out
 }
 
 /// `F3 Roof` for an entry of `failed_features()` (`{feature, id, error, type}`).
