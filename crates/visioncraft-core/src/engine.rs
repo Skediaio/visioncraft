@@ -428,11 +428,10 @@ fn read(bytes: &[u8], geometry: bool) -> Result<Glb, String> {
     let mut stack: Vec<(gltf::Node, Mat4)> =
         roots.into_iter().rev().map(|n| (n, IDENTITY)).collect();
     while let Some((node, world)) = stack.pop() {
+        // The node's own place: its transform after its parent's, for its mesh and its children.
+        let own = mul(&world, &matrix(node.transform()));
         let children: Vec<gltf::Node> = node.children().collect();
-        stack.extend(children.into_iter().rev().map(|c| {
-            let w = mul(&world, &matrix(node.transform()));
-            (c, w)
-        }));
+        stack.extend(children.into_iter().rev().map(|c| (c, own)));
         let Some(mesh) = node.mesh() else {
             continue;
         };
@@ -446,7 +445,7 @@ fn read(bytes: &[u8], geometry: bool) -> Result<Glb, String> {
                 .as_str()
                 .ok_or("a primitive without the name of its face")?
                 .to_string();
-            let mesh = geometry.then(|| read_mesh(&p, blob, &world)).transpose()?;
+            let mesh = geometry.then(|| read_mesh(&p, blob, &own)).transpose()?;
             groups.push(Group { face, color, mesh });
         }
         // A node without a primitive of triangles has no mesh in the file: nothing to show.
@@ -552,9 +551,16 @@ fn place(accessor: gltf::Accessor, blob: &[u8]) -> Result<(usize, usize, usize, 
             "an accessor packed with a byte stride of {stride} under {item}"
         ));
     }
-    let need = accessor.offset() + stride * count.saturating_sub(1) + item;
-    if need > view.length() || view.offset() + need > blob.len() {
-        return Err("an accessor beyond its buffer view".into());
+    // Checked: on a 32-bit target (wasm32) a file's numbers can overflow `usize`.
+    let beyond = || "an accessor beyond its buffer view".to_string();
+    let need = stride
+        .checked_mul(count.saturating_sub(1))
+        .and_then(|n| n.checked_add(accessor.offset()))
+        .and_then(|n| n.checked_add(item))
+        .ok_or_else(beyond)?;
+    let end = view.offset().checked_add(need).ok_or_else(beyond)?;
+    if need > view.length() || end > blob.len() {
+        return Err(beyond());
     }
     Ok((view.offset() + accessor.offset(), stride, item, count))
 }
@@ -788,5 +794,71 @@ mod tests {
         let world = mul(&parent, &child);
         close(point(&world, [0.0, 0.0, 0.0]), [1.0, 2.0, 0.0]);
         close(point(&IDENTITY, [3.0, 4.0, 5.0]), [3.0, 4.0, 5.0]);
+    }
+
+    /// A GLB of one triangle on one root node moved by `translation`.
+    fn one_triangle_glb(translation: [f32; 3]) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            bin.extend(v.iter().flat_map(|c| c.to_le_bytes()));
+        }
+        for _ in 0..3 {
+            bin.extend([0.0f32, 0.0, 1.0].iter().flat_map(|c| c.to_le_bytes()));
+        }
+        bin.extend([0u16, 1, 2, 0].iter().flat_map(|i| i.to_le_bytes()));
+        let json = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{
+                "mesh": 0,
+                "translation": translation,
+                "extras": {"feature": "F1"},
+            }],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1},
+                "indices": 2,
+                "extras": {"face": "F1:face(1)"},
+            }]}],
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 6},
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0],
+                },
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"},
+            ],
+        });
+        let mut json = serde_json::to_vec(&json).unwrap();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut glb = Vec::new();
+        glb.extend(b"glTF");
+        glb.extend(2u32.to_le_bytes());
+        glb.extend((total as u32).to_le_bytes());
+        glb.extend((json.len() as u32).to_le_bytes());
+        glb.extend(b"JSON");
+        glb.extend(&json);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(&bin);
+        glb
+    }
+
+    #[test]
+    fn a_nodes_own_transform_moves_its_mesh() {
+        let glb = read(&one_triangle_glb([10.0, 20.0, 30.0]), true).unwrap();
+        let mesh = glb.nodes[0].groups[0].mesh.as_ref().unwrap();
+        close(mesh.positions[0], [10.0, 20.0, 30.0]);
+        close(mesh.positions[1], [11.0, 20.0, 30.0]);
+        close(mesh.positions[2], [10.0, 21.0, 30.0]);
     }
 }
