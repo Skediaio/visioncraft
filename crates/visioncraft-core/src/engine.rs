@@ -19,11 +19,13 @@
 //! exactly that grey differs from the default only in a metallic or roughness a colour here does
 //! not carry: it reads as no colour.)
 //!
-//! **Assemblies.** A `.3dcraftasm` names its instances (parts packed into it or in files beside
-//! it, each with its parameters) and the mates that place them. The engine reads the sources,
-//! solves the mates and places the bodies; the same export then holds the placed bodies in metres
-//! with +Y up, one node per placed body named after its instance, with the face names of its
-//! part. Here that mesh is the model, at one tolerance for all: a thousandth of the largest
+//! **Assemblies.** A `.3dcraftasm` names its instances (each with its parameters) and the mates
+//! that place them. The import opens the bytes without a file system, so only the parts packed
+//! into the assembly are found: an instance of a part in a file beside it is left out, with a
+//! warning naming it. The engine solves the mates and places the bodies; the same export then holds the placed bodies in
+//! metres with +Y up, one node per placed body named after its instance, with the face names of its
+//! part, which we prefix with the instance (`<instance>/<face>`) so instances of one part stay
+//! apart. Here that mesh is the model, at one tolerance for all: a thousandth of the largest
 //! part's diagonal, as our own meshing takes a thousandth of each body's, with the engine's
 //! angle criterion (10 degrees) beside it so small holes and thin tubes stay round in parts far
 //! smaller than the largest. A body the engine cannot mesh with that criterion (a propeller's
@@ -338,8 +340,16 @@ fn finish(
                 .as_ref()
                 .ok_or_else(|| ImportError::Engine("the export has no mesh".into()))?;
             let face = model.faces.len() as u32;
+            // Instances of one part share its face names, and the app finds materials, photos
+            // and planting by face name across the model: `<instance>/<face>`, as the engine
+            // names a mate's faces, tells them apart.
+            let owner = if node.name.is_empty() {
+                &id
+            } else {
+                &node.name
+            };
             model.faces.push(Face {
-                name: g.face.clone(),
+                name: format!("{owner}/{}", g.face),
                 body: body_index,
                 color: g.color,
             });

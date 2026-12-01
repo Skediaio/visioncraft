@@ -497,6 +497,14 @@ fn an_assembly_imports_with_its_parts_placed() {
     assert!(model.bodies.len() > 1, "{} bodies", model.bodies.len());
     assert_eq!(model.triangle_faces.len(), model.triangles.len());
     assert!(model.faces.iter().all(|f| !f.name.is_empty()));
+    let names: std::collections::HashSet<&str> =
+        model.faces.iter().map(|f| f.name.as_str()).collect();
+    eprintln!(
+        "toggle clamp: {} faces, {} distinct names",
+        model.faces.len(),
+        names.len()
+    );
+    assert_eq!(names.len(), model.faces.len(), "all face names unique");
     // The parts are placed by the assembly's mates: they do not all sit at the same place.
     let first = model.bodies[0].bounds;
     assert!(
