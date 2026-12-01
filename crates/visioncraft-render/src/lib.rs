@@ -1874,7 +1874,8 @@ struct SampledPipelines {
 /// double-sidedness (a skinned item of glass draws with it too: there are no skinned glass
 /// twins), the shadow pass by category and the planar reflection by variant. Made on the first
 /// `Renderer::add_skinned_item` and made again on a quality change while the renderer has
-/// skinned items (`set_quality`), so a scene without any never compiles them.
+/// skinned items (`set_quality`), so a scene without any never compiles them. A still or a photo
+/// at another quality than the live view's stands in its own set for that picture (`still.rs`).
 struct SkinnedPipelines {
     depth: [wgpu::RenderPipeline; 4],
     forward: [wgpu::RenderPipeline; 4],

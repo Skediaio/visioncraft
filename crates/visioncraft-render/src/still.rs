@@ -17,11 +17,20 @@ use std::task::{Context, Poll, Waker};
 
 use glam::{Mat4, Vec3};
 
-use crate::{FramePart, LOD_UNSET, Pipelines, Quality, Renderer, SampledPipelines, Targets};
+use crate::{
+    FramePart, LOD_UNSET, Pipelines, Quality, Renderer, SampledPipelines, SkinnedPipelines, Targets,
+};
 
-/// Pipelines an offscreen frame uses instead of the live ones (none where those do): all of
-/// them for the other shading (`Quality::fast_shading`), the multisampled ones for other samples.
-type Offscreen = (Option<Pipelines>, Option<SampledPipelines>);
+/// The pipelines an offscreen frame uses instead of the live ones (none where those do): all
+/// of them for the other shading (`Quality::fast_shading`), the multisampled ones for other
+/// samples, and with either the skinned twins (`SkinnedPipelines`, of the same scene module
+/// and sample count), when the renderer has any.
+#[derive(Default)]
+struct Offscreen {
+    scene: Option<Pipelines>,
+    sampled: Option<SampledPipelines>,
+    skinned: Option<SkinnedPipelines>,
+}
 
 pub const MAX_STILL: (u32, u32) = (3840, 2160);
 
@@ -130,11 +139,11 @@ impl Renderer {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let sampled = self.offscreen_pipelines(quality);
+        let offscreen = self.offscreen_pipelines(quality);
 
         let (_, _, encoder) = self.render_offscreen(
             targets,
-            sampled,
+            offscreen,
             quality,
             (width, height),
             (view, proj, eye),
@@ -160,48 +169,64 @@ impl Renderer {
         })
     }
 
-    /// The pipelines a frame at `quality` needs where the live ones do not do (`Offscreen`).
+    /// The pipelines a frame at `quality` needs where the live ones do not do (`Offscreen`),
+    /// made per call: a photo keeps its set for all its samples, a still draws one frame.
     fn offscreen_pipelines(&self, quality: Quality) -> Offscreen {
         let (device, layouts) = (&self.device, &self.layouts);
+        // The skinned twins share the scene module and the sample count of the pipelines they
+        // go with: stood in when the renderer has any (a scene without a skinned item compiles
+        // nothing for it). Without them the skinned items drew in the picture's pass with the
+        // live view's, and wgpu refused the draw when the sample count differed.
+        let skinned = |modules: &[wgpu::ShaderModule]| {
+            self.skin_pipelines.as_ref().map(|_| {
+                SkinnedPipelines::new(device, layouts, modules, quality.samples(), self.coverage)
+            })
+        };
         if quality.fast_shading != self.quality.fast_shading {
             let modules = crate::shader_modules(device, quality.fast_shading, self.coverage);
-            return (
-                Some(Pipelines::new(
+            return Offscreen {
+                scene: Some(Pipelines::new(
                     device,
                     layouts,
                     &modules,
                     self.output_format,
                 )),
-                Some(SampledPipelines::new(
+                sampled: Some(SampledPipelines::new(
                     device,
                     layouts,
                     &modules,
                     quality.samples(),
                     self.coverage,
                 )),
-            );
+                skinned: skinned(&modules),
+            };
         }
-        let sampled = (quality.msaa != self.quality.msaa).then(|| {
-            SampledPipelines::new(
-                device,
-                layouts,
-                &self.modules,
-                quality.samples(),
-                self.coverage,
-            )
-        });
-        (None, sampled)
+        if quality.msaa != self.quality.msaa {
+            return Offscreen {
+                scene: None,
+                sampled: Some(SampledPipelines::new(
+                    device,
+                    layouts,
+                    &self.modules,
+                    quality.samples(),
+                    self.coverage,
+                )),
+                skinned: skinned(&self.modules),
+            };
+        }
+        Offscreen::default()
     }
 
-    /// Renders `part` of one frame into `targets` (and with the pipelines `sampled` where the live ones
-    /// do not do, `offscreen_pipelines`) from `view`/`proj`/`eye`, copies the output
-    /// into `buffer`, and puts the live state back. Returns the targets for another frame and
-    /// the encoder to submit. `quality` is sanitized as in `set_quality` (`Quality::sanitized`).
+    /// Renders `part` of one frame into `targets` (and with the pipelines `offscreen` where the live
+    /// ones do not do, `offscreen_pipelines`) from `view`/`proj`/`eye`, copies the output
+    /// into `buffer`, and puts the live state back. Returns the targets for another frame, the
+    /// offscreen pipelines (a photo's next sample) and the encoder to submit. `quality` is
+    /// sanitized as in `set_quality` (`Quality::sanitized`).
     #[allow(clippy::too_many_arguments)]
     fn render_offscreen(
         &mut self,
         targets: Targets,
-        sampled: Offscreen,
+        offscreen: Offscreen,
         quality: Quality,
         (width, height): (u32, u32),
         (view, proj, eye): (Mat4, Mat4, Vec3),
@@ -218,8 +243,17 @@ impl Renderer {
         }
         // Swap the live state out, render, swap it back.
         let live_targets = std::mem::replace(&mut self.targets, targets);
-        let live_pipelines = sampled.0.map(|p| std::mem::replace(&mut self.pipelines, p));
-        let live_sampled = sampled.1.map(|s| std::mem::replace(&mut self.sampled, s));
+        let live_pipelines = offscreen
+            .scene
+            .map(|p| std::mem::replace(&mut self.pipelines, p));
+        let live_sampled = offscreen
+            .sampled
+            .map(|s| std::mem::replace(&mut self.sampled, s));
+        // The skinned twins too, or the skinned items draw in the picture's pass with the live
+        // view's: refused when the sample count differs.
+        let live_skinned = offscreen
+            .skinned
+            .and_then(|s| self.skin_pipelines.replace(s));
         let live = (self.size, self.quality, self.view, self.proj, self.eye);
         let live_cache = self.far_cache.take();
         let live_far_dirty = self.far_dirty.take();
@@ -270,6 +304,7 @@ impl Renderer {
         let used_targets = std::mem::replace(&mut self.targets, live_targets);
         let used_pipelines = live_pipelines.map(|p| std::mem::replace(&mut self.pipelines, p));
         let used_sampled = live_sampled.map(|s| std::mem::replace(&mut self.sampled, s));
+        let used_skinned = live_skinned.and_then(|s| self.skin_pipelines.replace(s));
         (self.size, self.quality, self.view, self.proj, self.eye) = live;
         self.far_cache = live_cache;
         self.far_dirty = live_far_dirty;
@@ -285,7 +320,15 @@ impl Renderer {
             }
         }
 
-        (used_targets, (used_pipelines, used_sampled), encoder)
+        (
+            used_targets,
+            Offscreen {
+                scene: used_pipelines,
+                sampled: used_sampled,
+                skinned: used_skinned,
+            },
+            encoder,
+        )
     }
 }
 
@@ -370,7 +413,7 @@ enum FocusState {
 /// the web too: `photo_finish` gives a [`Still`] to poll.
 pub struct Photo {
     targets: Option<Targets>,
-    sampled: Offscreen,
+    offscreen: Offscreen,
     quality: Quality,
     size: (u32, u32),
     /// The view, projection and eye the samples scatter round.
@@ -580,7 +623,7 @@ impl Renderer {
             &self.physical.aerial,
             true,
         );
-        let sampled = self.offscreen_pipelines(quality);
+        let offscreen = self.offscreen_pipelines(quality);
         let extent = targets.hdr_texture.size();
         let hdr_size = (extent.width, extent.height);
         let pipes = self
@@ -623,7 +666,7 @@ impl Renderer {
         };
         Ok(Photo {
             targets: Some(targets),
-            sampled,
+            offscreen,
             quality,
             size: (width, height),
             camera,
@@ -679,10 +722,10 @@ impl Renderer {
         }
         // `render_offscreen` starts without cached shadows, so each sample casts its own.
         let targets = photo.targets.take().ok_or("photo targets missing")?;
-        let sampled = std::mem::take(&mut photo.sampled);
-        let (targets, sampled, mut encoder) = self.render_offscreen(
+        let offscreen = std::mem::take(&mut photo.offscreen);
+        let (targets, offscreen, mut encoder) = self.render_offscreen(
             targets,
-            sampled,
+            offscreen,
             photo.quality,
             photo.size,
             (view, proj, eye),
@@ -752,7 +795,7 @@ impl Renderer {
             _ => None,
         };
         photo.targets = Some(targets);
-        photo.sampled = sampled;
+        photo.offscreen = offscreen;
         self.queue.submit([encoder.finish()]);
         if let Some(buffer) = probe {
             let mapped = Arc::new(Mutex::new(None));
@@ -782,7 +825,7 @@ impl Renderer {
     pub fn photo_finish(&mut self, photo: Photo) -> Result<Still, String> {
         let Photo {
             targets,
-            sampled,
+            offscreen,
             quality,
             size: (width, height),
             camera,
@@ -829,7 +872,7 @@ impl Renderer {
         });
         let (_, _, encoder) = self.render_offscreen(
             targets,
-            sampled,
+            offscreen,
             quality,
             (width, height),
             camera,
