@@ -6,7 +6,7 @@ fn y_up(v: [f32; 3]) -> [f32; 3] {
     [v[0], v[2], -v[1]]
 }
 
-fn srgb_to_linear(c: u8) -> f32 {
+pub(crate) fn srgb_to_linear(c: u8) -> f32 {
     let c = f32::from(c) / 255.0;
     if c <= 0.04045 {
         c / 12.92
@@ -52,7 +52,8 @@ fn mesh_body(body: &craft3d_topo::Body) -> Result<(craft3d_tess::WithinBudget, b
     Err(last)
 }
 
-/// Reads a `.3dcraft` file, rebuilds its feature history and meshes every body it ends with.
+/// Reads a `.3dcraft` part, rebuilds its feature history and meshes every body it ends with.
+/// A `.3dcraftasm` assembly is placed and meshed by 3DCraft's engine instead ([`crate::engine`]).
 ///
 /// Axes: 3dcraft is Z up (`docs/guide/reference.md`: "X, Y and Z, with Z up"); positions and
 /// normals are converted with `(x, y, z) -> (x, z, -y)` to the world's Y up. Lengths are
@@ -62,7 +63,7 @@ fn mesh_body(body: &craft3d_topo::Body) -> Result<(craft3d_tess::WithinBudget, b
 pub fn import_3dcraft(bytes: &[u8]) -> Result<ImportedModel, ImportError> {
     let doc = craft3d_format::from_bytes(bytes).map_err(|e| ImportError::Format(e.to_string()))?;
     if doc.is_assembly() {
-        return Err(ImportError::Assembly);
+        return crate::engine::assembly(bytes);
     }
     let metres = craft3d_regen::metres_per_unit(doc.units.length);
     let regen = craft3d_regen::regenerate(&doc);
