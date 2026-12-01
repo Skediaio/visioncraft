@@ -117,7 +117,8 @@ impl fmt::Display for ModelCodecError {
 
 impl std::error::Error for ModelCodecError {}
 
-const MAGIC: &[u8; 4] = b"VCM1";
+/// `VCM1`: before faces had a colour of their own (v25); such a blob is refused by its header.
+const MAGIC: &[u8; 4] = b"VCM2";
 
 struct Reader<'a>(&'a [u8]);
 
@@ -178,10 +179,18 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend(s.as_bytes());
 }
 
+/// A colour with a flag: a byte saying whether there is one, then its four floats.
+fn put_color(out: &mut Vec<u8>, color: Option<[f32; 4]>) {
+    out.push(u8::from(color.is_some()));
+    for c in color.unwrap_or([0.0; 4]) {
+        out.extend(c.to_le_bytes());
+    }
+}
+
 impl ImportedModel {
-    /// The model as bytes: `VCM1`, the counts, then positions, normals, triangles and per-triangle
-    /// faces as little-endian arrays, then faces, bodies and warnings. About 24 bytes per vertex
-    /// and 16 per triangle; no compression, so a worker can hand it over cheaply.
+    /// The model as bytes: `VCM2`, the counts, then positions, normals, triangles and per-triangle
+    /// faces as little-endian arrays, then faces, bodies and warnings. About 24 bytes per vertex,
+    /// 16 per triangle and 29 per face; no compression, so a worker can hand it over cheaply.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             64 + self.positions.len() * 24 + self.triangles.len() * 16 + self.faces.len() * 32,
@@ -200,15 +209,13 @@ impl ImportedModel {
         for f in &self.faces {
             put_str(&mut out, &f.name);
             put_u32(&mut out, f.body);
+            put_color(&mut out, f.color);
         }
         put_u32(&mut out, self.bodies.len() as u32);
         for b in &self.bodies {
             put_str(&mut out, &b.id);
             put_str(&mut out, &b.name);
-            out.push(u8::from(b.color.is_some()));
-            for c in b.color.unwrap_or([0.0; 4]) {
-                out.extend(c.to_le_bytes());
-            }
+            put_color(&mut out, b.color);
             put_u32(&mut out, b.triangles.start);
             put_u32(&mut out, b.triangles.end);
             for c in b.bounds.iter().flatten() {
@@ -240,28 +247,26 @@ impl ImportedModel {
         let triangle_faces = (0..triangles)
             .map(|_| r.u32())
             .collect::<Result<Vec<_>, _>>()?;
-        let face_count = r.count(8)?;
+        let face_count = r.count(25)?;
         let faces = (0..face_count)
             .map(|_| {
-                Ok(Face {
-                    name: r.string()?,
-                    body: r.u32()?,
-                    color: None,
-                })
+                let name = r.string()?;
+                let body = r.u32()?;
+                let color = read_color(&mut r)?;
+                Ok(Face { name, body, color })
             })
             .collect::<Result<Vec<_>, ModelCodecError>>()?;
         let body_count = r.count(1)?;
         let mut bodies = Vec::with_capacity(body_count);
         for _ in 0..body_count {
             let (id, name) = (r.string()?, r.string()?);
-            let has_color = r.take(1)?[0] == 1;
-            let color = r.floats::<4>(1)?[0];
+            let color = read_color(&mut r)?;
             let (start, end) = (r.u32()?, r.u32()?);
             let b = r.floats::<3>(2)?;
             bodies.push(Body {
                 id,
                 name,
-                color: has_color.then_some(color),
+                color,
                 triangles: start..end,
                 bounds: [b[0], b[1]],
             });
@@ -303,6 +308,17 @@ impl ImportedModel {
             return Err(bad("an index points outside its list"));
         }
         Ok(model)
+    }
+}
+
+/// What [`put_color`] wrote. The flag must be 0 or 1.
+fn read_color(r: &mut Reader<'_>) -> Result<Option<[f32; 4]>, ModelCodecError> {
+    let flag = r.take(1)?[0];
+    let color = r.floats::<4>(1)?[0];
+    match flag {
+        0 => Ok(None),
+        1 => Ok(Some(color)),
+        _ => Err(ModelCodecError("a colour flag is not 0 or 1".into())),
     }
 }
 
