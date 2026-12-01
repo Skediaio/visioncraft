@@ -123,7 +123,10 @@ stay unassigned.
 A `.3dcraftasm` assembly loads the same way (`kind` is `3dcraft` then too):
 `{"name": "Clamp", "kind": "3dcraft", "source": "toggle-clamp.3dcraftasm"}`. 3DCraft's engine
 places its parts as the assembly's mates put them; the model has one body per placed part, named
-after the instance, in metres. Faces keep their part's persistent names.
+after the instance, in metres. Faces keep their part's persistent names, prefixed with the instance (`Bar[1]/F1:face(3)`) so
+instances of one part stay apart. Only parts packed into
+the `.3dcraftasm` are found: an instance of a part in a file beside it is left out, with a warning
+naming it.
 
 ### 3. Materials by face
 
