@@ -1,6 +1,7 @@
 # VisionCraft
 
-Real-time visualisation of houses and gardens. Draw a design or load a `.3dcraft` file, add
+Real-time visualisation of houses and gardens. Draw a design or load a `.3dcraft` part or
+`.3dcraftasm` assembly, add
 materials, plants and lights from an open-source asset library, shape the terrain, walk through
 the result and export pictures. It runs in the browser on WebGPU and as a desktop application.
 

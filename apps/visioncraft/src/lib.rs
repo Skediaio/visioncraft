@@ -526,7 +526,7 @@ impl App {
                 self.pending_replace = Some(Replace::Open { name, bytes, path });
             }
             "visioncraft" | "json" | "zip" => self.open_project(&name, &bytes, path.as_deref()),
-            "3dcraft" | "obj" => {
+            "3dcraft" | "3dcraftasm" | "obj" => {
                 self.loading = Some(Job {
                     name,
                     bytes: Arc::from(bytes),
@@ -1616,9 +1616,12 @@ impl App {
             Action::ToggleWalk => self.toggle_walk(ctx),
             Action::Mode(m) => self.set_mode(ctx, m),
             Action::SelectModel(id) => self.modelui.selected = Some(id),
-            Action::ReloadModel(id) | Action::Relink(id) => {
-                files::pick(&self.inbox, ctx, Some(id), &["3dcraft", "obj"])
-            }
+            Action::ReloadModel(id) | Action::Relink(id) => files::pick(
+                &self.inbox,
+                ctx,
+                Some(id),
+                &["3dcraft", "3dcraftasm", "obj"],
+            ),
         }
     }
 
@@ -2352,7 +2355,7 @@ impl eframe::App for App {
                     self.draw.tool = draw::Tool::Area;
                     self.toasts.info(strings::START_DRAW_HINT);
                 }
-                Some(1) => files::pick(&self.inbox, &ctx, None, &["3dcraft", "obj"]),
+                Some(1) => files::pick(&self.inbox, &ctx, None, &["3dcraft", "3dcraftasm", "obj"]),
                 Some(2) => self.open_example("garden", strings::EXAMPLE_NAME),
                 Some(3) => self.open_example("estate", strings::ESTATE_NAME),
                 Some(4) => self.open_example("beach-house", strings::BEACH_HOUSE_NAME),

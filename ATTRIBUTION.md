@@ -9,9 +9,10 @@ written here unless the licence column says otherwise.
 
 | Where | Origin | Licence |
 |---|---|---|
-| `crates/visioncraft-core/Cargo.toml` | `craft3d-format`, `-doc`, `-regen`, `-tess`, `-topo`, `-zipstore` as git dependencies, tag `v0.3.0` | MIT |
+| `crates/visioncraft-core/Cargo.toml` | `craft3d-format`, `-doc`, `-regen`, `-tess`, `-topo`, `-zipstore`, `-engine`, `-render` as git dependencies, tag `v0.3.0` | MIT |
 | `crates/visioncraft-automation/Cargo.toml` | `craft3d-doc` (SHA-256) as git dependency | MIT |
 | `crates/visioncraft-core/src/import.rs` | Ported in outline from `crates/engine/src/scene.rs` | MIT |
+| `crates/visioncraft-core/src/engine.rs` | 3DCraft's colour rule for bodies and faces and the placement of assemblies are not ported: `craft3d-engine` is asked through its public `file.export` (`crates/engine/src/gltf_export.rs`, `crates/io/src/gltf.rs`, `crates/meshio/src/gltf.rs` there describe the file this reads); written anew | MIT |
 | `crates/visioncraft-automation/src/fields.rs` | Ported from `crates/automation/src/fields.rs` | MIT |
 | `crates/visioncraft-automation/src/lines.rs` | Ported from `crates/automation/src/lines.rs` | MIT |
 | `crates/visioncraft-automation/src/rpc.rs` | Ported from `crates/automation/src/rpc.rs` | MIT |
@@ -24,6 +25,8 @@ written here unless the licence column says otherwise.
 | `crates/visioncraft-core/src/examples/villa.3dcraft` | The showcase villa, `docs/showcase/villa.3dcraft`, Johan Coppens; the estate example's house, unchanged | MIT |
 | `crates/visioncraft-core/src/examples/beach-house.3dcraft` | Made for this project: generated with `craft3d-cli` v0.1.1 from `examples/models/beach-house/generate.py`; no 3DCraft sample is reused | MIT |
 | `crates/visioncraft-core/tests/data/plane-cut-house.3dcraft` | 3DCraft's own fixture of format version 78, `crates/format/tests/fixtures/versions/v78.3dcraft` at tag v0.3.0 (Johan Coppens; written by its `craft3d-cli`), copied unchanged | MIT |
+| `crates/visioncraft-core/tests/data/hydraulic-cylinder.3dcraft`, `flat-pack-bookcase.3dcraft` | *Hydraulic cylinder* and *Flat-pack bookcase* by Johan Coppens, from the 3DCraft examples ([johancoppens/3dcraft-examples](https://github.com/johancoppens/3dcraft-examples) `examples/15-hydraulic-cylinder`, `examples/22-flat-pack-bookcase`), copied unchanged from `docs/examples/published/` of [johancoppens/3dcraft](https://github.com/johancoppens/3dcraft) at tag v0.3.0 (where `docs/examples/published/LICENSE.md` and `ATTRIBUTION.md` record them) | MIT |
+| `crates/visioncraft-core/tests/data/toggle-clamp.3dcraftasm` | *Horizontal toggle clamp* by Johan Coppens, from the 3DCraft assemblies ([johancoppens/3dcraft-assemblies-examples](https://github.com/johancoppens/3dcraft-assemblies-examples) `assemblies/01-toggle-clamp`), copied unchanged from `docs/examples/published/` of [johancoppens/3dcraft](https://github.com/johancoppens/3dcraft) at tag v0.3.0; unchanged, as its licence asks to tell | CC BY 4.0 |
 
 ## From other open-source code
 

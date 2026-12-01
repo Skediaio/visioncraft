@@ -115,6 +115,54 @@ fn a_garden_is_built_saved_reloaded_and_inspected() {
     assert_eq!(i2["shapes"][0]["faces"], json!(["S1:top"]));
 }
 
+/// A `.3dcraftasm` assembly is a 3dcraft model to the project: 3DCraft's engine places its parts.
+#[test]
+fn an_assembly_converts_like_a_part() {
+    let d = dir("assembly");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/visioncraft-core/tests/data/toggle-clamp.3dcraftasm"
+        ),
+        d.join("toggle-clamp.3dcraftasm"),
+    )
+    .unwrap();
+    let out = cli(
+        &["convert", "toggle-clamp.3dcraftasm", "clamp.visioncraft"],
+        &d,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = cli(
+        &[
+            "run",
+            "clamp.visioncraft",
+            "--cmd",
+            "document.inspect",
+            "--params",
+            "{}",
+        ],
+        &d,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results = lines(&out);
+    let m = &results[0]["models"][0];
+    assert_eq!(m["kind"], "3dcraft");
+    assert_eq!(m["loaded"], true);
+    // One body per placed part, and they are not all one.
+    let bodies = m["bodies"].as_u64().unwrap();
+    assert!(bodies > 1, "{m}");
+    assert!(m["triangles"].as_u64().unwrap() > 1000, "{m}");
+    assert!(m["warnings"].is_null(), "{m}");
+}
+
 #[test]
 fn a_failing_batch_saves_nothing_and_exit_codes_say_why() {
     let d = dir("codes");

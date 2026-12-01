@@ -40,7 +40,7 @@ Subcommands:
   export     Render the viewpoints at the export presets (Screen, HD, 4K, ...)
   replay     Render a tour through the viewpoints as numbered PNG frames
   film       Render a film (shots of camera moves) as numbered PNG frames, or a video
-  convert    Make a .visioncraft project of a .3dcraft or .obj model, or rewrite one
+  convert    Make a .visioncraft project of a .3dcraft, .3dcraftasm or .obj model, or rewrite one
   new        Write an empty project
   cache      Show or clear the cache of generated plants and compressed maps
   serve      JSON-lines server on stdin/stdout, for scripts
@@ -239,7 +239,8 @@ PHOTO_FLAGS
 const HELP_CONVERT: &str = "\
 Usage: visioncraft-cli convert IN OUT
 
-IN a .3dcraft or .obj model: OUT is a new .visioncraft project with that model
+IN a .3dcraft part, a .3dcraftasm assembly or an .obj model: OUT is a new .visioncraft
+project with that model
 (as model m1, its path relative to OUT). IN a .visioncraft project: OUT is the
 same project written again in the current format, model paths following it.";
 
@@ -1267,7 +1268,13 @@ fn cmd_convert(raw: &[String]) -> Res {
     let mut host = local_host();
     match ext(input).as_str() {
         "visioncraft" => open_or_new(&mut host, Some(input))?,
-        kind @ ("3dcraft" | "obj") => {
+        // An assembly is a 3dcraft model to the project (`model.add` reads both by content).
+        kind @ ("3dcraft" | "3dcraftasm" | "obj") => {
+            let kind = if kind == "3dcraftasm" {
+                "3dcraft"
+            } else {
+                kind
+            };
             let abs = std::path::absolute(input).map_err(|e| CliError::Failed(e.to_string()))?;
             let name = Path::new(input)
                 .file_stem()
@@ -1282,7 +1289,7 @@ fn cmd_convert(raw: &[String]) -> Res {
         }
         other => {
             return Err(CliError::Usage(format!(
-                "IN must be .visioncraft, .3dcraft or .obj, got `.{other}`"
+                "IN must be .visioncraft, .3dcraft, .3dcraftasm or .obj, got `.{other}`"
             )));
         }
     }

@@ -115,7 +115,18 @@ Each recipe is the arguments of one `command_batch` on a new project, and is run
 ```
 
 A 3DCraft file is in millimetres made metres (a 40 mm plate is 0.04 m); `scale` multiplies it.
-The model's `bbox` in `document.inspect` is in world space, after the transform.
+The model's `bbox` in `document.inspect` is in world space, after the transform. Its faces keep
+the colours 3DCraft gives them (a body the colour of the body it was cut or filleted from, a face
+a colour of its own); faces without one take the material assigned to the model, or its body, or
+stay unassigned.
+
+A `.3dcraftasm` assembly loads the same way (`kind` is `3dcraft` then too):
+`{"name": "Clamp", "kind": "3dcraft", "source": "toggle-clamp.3dcraftasm"}`. 3DCraft's engine
+places its parts as the assembly's mates put them; the model has one body per placed part, named
+after the instance, in metres. Faces keep their part's persistent names, prefixed with the instance (`Bar[1]/F1:face(3)`) so
+instances of one part stay apart. Only parts packed into
+the `.3dcraftasm` are found: an instance of a part in a file beside it is left out, with a warning
+naming it.
 
 ### 3. Materials by face
 
