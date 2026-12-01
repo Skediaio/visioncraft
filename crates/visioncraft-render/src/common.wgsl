@@ -110,7 +110,7 @@ struct Globals {
     flash: vec4<f32>,           // lightning (lightning.rs): xyz the flash in the cloud (world m), w its light in the cloud (kcd/m2; 0 none)
     bolt: vec4<f32>,            // x the bolt's seed, y its brightness (0 none), z the flash's light on the scene as a radiance of the sky over it (kcd/m2, `flash_sky`; 0 none), w the bolt's ground height (m)
     sky_dir: vec4<f32>,         // xyz towards whatever lights the sky: the sun, or the moon once it outshines the sun's twilight (lib.rs `Lights`); w unused
-    moon_dir: vec4<f32>,        // xyz towards the moon (no moon: zero), w its disc's angular radius (rad; sky.wgsl `moon_disc`)
+    moon_dir: vec4<f32>,        // xyz towards the moon (no moon: zero), w the sine of its disc's angular radius (sky.wgsl `sine_between`)
     moon_light: vec4<f32>,      // rgb the moon's colour (luminance 1), w its disc's luminance (pre-exposed; 0: no moon)
     moon_phase: vec4<f32>,      // x the cosine of the moon's phase angle (1 full, -1 new), y its sine, z the moon waxes (0/1), w unused
     moon_side: vec4<f32>,       // xyz the sun's side of the moon's disc (the sun's direction projected on the disc's plane, unit; lib.rs `moon_side`), w unused
