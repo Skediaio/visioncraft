@@ -141,6 +141,9 @@ pub struct RenderRequest {
     /// The project's image files (plan underlays, wall photos) by their `file` (see
     /// [`HostState::images`]).
     pub images: Vec<(String, Arc<[u8]>)>,
+    /// The project's imported objects' files (`objects/*.glb`, see [`HostState::objects`]) by
+    /// the `file` the project names: what the asset store draws them from.
+    pub objects: Vec<(String, Arc<[u8]>)>,
     /// The host's plant catalogue (what `query.sun_hours` sizes crowns from), for the sun-hours
     /// map.
     pub assets: Vec<visioncraft_core::Asset>,
@@ -272,6 +275,12 @@ pub struct HostState {
     pub images: BTreeMap<String, Arc<[u8]>>,
     /// Image files that could not be read, by `file`: why.
     pub image_missing: BTreeMap<String, String>,
+    /// The imported objects' GLB files by the `file` the project names (relative to the project
+    /// file), read when one is added or the project opened, as the window holds them in its
+    /// asset store; a picture hands them to the store ([`RenderRequest::objects`]).
+    pub objects: BTreeMap<String, Arc<[u8]>>,
+    /// Object files that could not be read or are not a GLB, by `file`: why.
+    pub object_missing: BTreeMap<String, String>,
     /// The project as it was last opened or saved, for `dirty`.
     pub saved: Option<Project>,
     /// What plays beside the project: clips on placed objects and flashes, sampled at `clock`
@@ -367,6 +376,24 @@ impl HostState {
         Ok((Arc::from(bytes), size))
     }
 
+    /// Reads an imported object's file (relative to the project file): the GLB's bytes. A message
+    /// for a file that is missing, cannot be read or is not a GLB; whether it has anything to
+    /// draw is the renderer's to say (in the picture's `problems`).
+    pub fn load_object(&self, file: &str) -> Result<Arc<[u8]>, String> {
+        if file.contains("://") {
+            return Err(format!("`{file}`: objects from a URL are not loaded here"));
+        }
+        let path = self.access.resolve(file, false, self.base().as_deref())?;
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        if !is_glb(&bytes) {
+            return Err(format!(
+                "`{file}` is not a GLB file (a .glb is imported, see object.add)"
+            ));
+        }
+        Ok(Arc::from(bytes))
+    }
+
     /// Reads the images `project` names (underlays, wall photos) and that are not held yet.
     pub fn sync_images(&mut self, project: &Project) {
         for file in project.image_files() {
@@ -384,9 +411,28 @@ impl HostState {
         }
     }
 
+    /// Reads the files of the imported objects `project` names (`objects/*.glb` beside the
+    /// project file: what the window's asset store holds for them) and that are not held yet.
+    pub fn sync_objects(&mut self, project: &Project) {
+        for o in &project.objects {
+            if self.objects.contains_key(&o.file) || self.object_missing.contains_key(&o.file) {
+                continue;
+            }
+            match self.load_object(&o.file) {
+                Ok(bytes) => {
+                    self.objects.insert(o.file.clone(), bytes);
+                }
+                Err(why) => {
+                    self.object_missing.insert(o.file.clone(), why);
+                }
+            }
+        }
+    }
+
     /// Loads what `project` refers to and is not loaded yet (or was loaded for another source).
     pub fn sync_models(&mut self, project: &Project) {
         self.sync_images(project);
+        self.sync_objects(project);
         for m in &project.models {
             let have = self.models.get(&m.id).is_some_and(|l| l.source == m.source)
                 || self.missing.get(&m.id).is_some_and(|(s, _)| *s == m.source);
@@ -412,6 +458,12 @@ impl HostState {
 /// The built-in asset catalogue (`assets/catalog.json`), compiled in.
 pub fn builtin_catalog() -> Catalog {
     Catalog::from_json_bytes(include_bytes!("../../../assets/catalog.json")).unwrap_or_default()
+}
+
+/// Whether `bytes` start as a GLB does: the `glTF` magic, the one thing the loader checks of the
+/// container before reading its JSON chunk (what the file has to draw is the renderer's to say).
+fn is_glb(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"glTF")
 }
 
 /// The host of `visioncraft-cli` (and of tests): a session, its state, and pictures when
