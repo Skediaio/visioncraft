@@ -331,6 +331,43 @@ fn sky_seen(v: vec4<f32>, n: vec3<f32>) -> f32 {
 const PI: f32 = 3.14159265;
 const SKY_DEPTH: f32 = 1e9; // linear depth written where nothing was drawn
 
+// The camera's depth buffer's value at its far plane, where nothing was drawn: lib.rs
+// `FAR_DEPTH`, which clears the buffer to it (a unit test keeps the two equal). The buffer is
+// reversed-Z (0.0: the near plane at 1, cleared to 0), so a 32-bit float keeps its precision
+// along the whole range and tells surfaces apart by about 2^-24 x their distance at any near
+// plane. At 1.0, with lib.rs's `NEARER` and `NEARER_OR_EQUAL` back to `Less` and `LessEqual`,
+// it is the standard buffer (the near plane at 0, about 2^-24 x distance^2 / near): the
+// helpers below read and write the buffer through this one constant, and nothing else changes.
+// `g.proj`, `g.view_proj` and `g.inv_view_proj` are the camera's as the GPU has them (lib.rs
+// `write_globals` reverses the host's standard projection); the shadow maps, the snow cover map
+// and the impostor bakes are standard Z always (lib.rs `SHADOW_CLEAR`). The `select`s below
+// are `select(f, t, cond)`: `t` when `cond` is true (the standard buffer's reading), `f`
+// otherwise (the reversed one's). Both ways round they compile and validate; only the pictures
+// tell (with them swapped the sea's far clamp hid it nearer than a kilometre).
+const FAR_DEPTH: f32 = 0.0;
+
+// A depth `gap` short of the far plane: what the endless ground and the sea's far rings
+// write (scene.wgsl `GROUND_GAP`, sea.wgsl `SEA_GAP`).
+fn before_far(gap: f32) -> f32 {
+    return abs(FAR_DEPTH - gap);
+}
+
+// The nearer of two depths.
+fn nearer(a: f32, b: f32) -> f32 {
+    return select(max(a, b), min(a, b), FAR_DEPTH > 0.5);
+}
+
+// Whether a depth-buffer value is the far plane: where nothing was drawn.
+fn at_far(d: f32) -> bool {
+    return select(d <= 0.0, d >= 1.0, FAR_DEPTH > 0.5);
+}
+
+// A clip-space vertex's signed distance from the near plane, in clip units of z: negative
+// behind the eye (overlay.wgsl clips its lines there).
+fn in_front_of_near(c: vec4<f32>) -> f32 {
+    return select(c.w - c.z, c.z, FAR_DEPTH > 0.5);
+}
+
 // An orthographic projection has no perspective divide (its w row is
 // (0, 0, 0, 1)); plan and elevation views use one.
 fn is_ortho() -> bool {
@@ -366,9 +403,25 @@ fn pixels_per_metre(d: f32) -> f32 {
 }
 
 // Linear view depth (metres) from a depth-buffer value, any projection:
-// solves d = (P22 z + P32) / (P23 z + P33) for z (P[column][row]).
+// solves d = (P22 z + P32) / (P23 z + P33) for z (P[column][row]). Also the reversed buffer:
+// `g.proj` is the matrix the depth was written with, so the solve needs no case.
 fn linear_depth_of(d: f32) -> f32 {
     return -(g.proj[3][2] - d * g.proj[3][3]) / (d * g.proj[2][3] - g.proj[2][2]);
+}
+
+// The direction through a point of the screen (NDC x and y): from the projection itself
+// (`view_position`'s x and y at view depth 1, so also for an off-axis or sheared one), turned
+// into world space. Unnormalised: its view-space z is -1. An orthographic camera has no eye
+// ray: from the eye to the point at mid-depth, as before. Not from a point reconstructed at
+// one depth, which sat 2 x near from the eye: far from the origin an f32 position there had
+// lost the direction, and the sky moved with the near plane.
+fn ndc_ray(ndc: vec2<f32>) -> vec3<f32> {
+    if is_ortho() {
+        let p = g.inv_view_proj * vec4<f32>(ndc, 0.5, 1.0);
+        return p.xyz / p.w - g.camera.xyz;
+    }
+    let v = vec3<f32>((ndc.x + g.proj[2][0]) / g.proj[0][0], (ndc.y + g.proj[2][1]) / g.proj[1][1], -1.0);
+    return transpose(mat3x3<f32>(g.view[0].xyz, g.view[1].xyz, g.view[2].xyz)) * v;
 }
 
 // View-space position -> pixel (top-left origin).
@@ -391,7 +444,8 @@ fn ign_sampled(pixel: vec2<f32>) -> f32 {
     return fract(ign(pixel) + g.grade.w * 0.618034);
 }
 
-// Fullscreen triangle; z = 1 puts it on the far plane (the sky uses that).
+// Fullscreen triangle; z = 1 (the far plane of a standard-Z buffer: the sky sets its own,
+// `FAR_DEPTH`).
 fn fullscreen(i: u32) -> vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(p * 2.0 - 1.0, 1.0, 1.0);

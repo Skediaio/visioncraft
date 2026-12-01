@@ -140,6 +140,8 @@ fn impostor_shadow_towards(vi: u32, sun: vec3<f32>) -> vec3<f32> {
 fn vs_impostor_shadow(@builtin(vertex_index) vi: u32, v: ImpostorIn) -> ImpostorVarying {
     let m = model(v.m0, v.m1, v.m2, v.m3);
     var out = impostor_vertex(vi, m, impostor_shadow_towards(vi, g.sun_dir.xyz));
+    // Standard Z: the shadow maps are cleared to 1.0 and tested with `Less` (lib.rs
+    // `SHADOW_CLEAR`), whatever the camera's depth buffer does.
     out.clip = cascade.view_proj * vec4<f32>(out.world, 1.0);
     out.fade = 1.0;
     return out;
@@ -405,6 +407,7 @@ struct BakeOut {
 @vertex
 fn vs_bake(v: VertexIn) -> BakeOut {
     var out: BakeOut;
+    // Standard Z: the impostor bake's own orthographic buffer (impostor.rs, cleared to 1.0).
     out.clip = cascade.view_proj * vec4<f32>(v.position, 1.0);
     out.uv = v.uv;
     out.normal = v.normal;

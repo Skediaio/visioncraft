@@ -8,7 +8,9 @@
 //!    192x108, atmosphere.rs), the ambient SH (`Rgba32Float` 9x1, copied into
 //!    the globals) and, two mips per frame, the environment cube
 //!    (`Rgba16Float` 64^2 x 6 faces x 6 mips, prefiltered per roughness)
-//! 1. shadow cascades, depth only, `Depth32Float` 2D array (one layer each);
+//! 1. shadow cascades, depth only, `Depth32Float` 2D array (one layer each),
+//!    standard Z like every map the renderer makes for itself (the snow cover
+//!    map, the impostor bakes: cleared to 1, `Less`);
 //!    cutout materials alpha-test, glass stipples, wind animates (not in the
 //!    cached far cascade); with 3+ cascades the middle ones alternate frames.
 //!    A moving sun (`set_sun`) keeps every cascade's map and matrix and marks them stale: the
@@ -18,8 +20,9 @@
 //!    playing) make stale only the maps their old or new shadow can be sampled in and the snow
 //!    cover map over them (`stale_moved`). Only a scene change, a resize or a quality or
 //!    distance change drops the caches (`invalidate_shadows`)
-//! 2. depth pre-pass, `Depth32Float` (4x MSAA when enabled); cutout
-//!    materials write their coverage through the sample mask
+//! 2. depth pre-pass, `Depth32Float` (4x MSAA when enabled), the camera's
+//!    reversed-Z buffer (cleared to 0, the near plane at 1: "Depth" below);
+//!    cutout materials write their coverage through the sample mask
 //! 3. depth resolve: sample 0 -> linear view depth, `R32Float`
 //! 4. AO + contact shadows at half (ULTRA: full) render size, `Rg8Unorm`, depth-aware blur (H, V)
 //! 5. planar reflections of water (when enabled): the visible water surfaces
@@ -28,12 +31,14 @@
 //!    `Quality::water_planes` of them each draw the scene mirrored about
 //!    their height into one layer of an `Rgba16Float` array at render size /
 //!    divisor (coarser LODs, no screen-space effects, scissored to where the
-//!    plane shows), over one `Depth32Float` cleared per pass. Every other
+//!    plane shows), over one `Depth32Float` cleared per pass (reversed-Z too,
+//!    through the same `write_globals`). Every other
 //!    water surface reflects the opaque scene of the frame along its
 //!    reflected ray when `screen_reflections` is on, else the environment
 //!    cube (step 6)
 //! 6. forward PBR, `Rgba16Float` (MSAA, resolved into a 1x target): opaque
-//!    and cutout geometry (cutout with an Equal depth test), the infinite
+//!    and cutout geometry over the pre-pass's depth (cutout with an Equal depth
+//!    test), the infinite
 //!    ground, the sky, then glass, water and alpha-blended materials sorted
 //!    back to front (not in the depth pre-pass, so not in AO and not
 //!    depth-writing); distance haze on everything
@@ -49,6 +54,20 @@
 //! 11. plan underlays (`set_underlays`): flat, unlit images alpha-blended onto the output,
 //!     depth-tested against the scene
 //! 12. overlay lines and points, alpha-blended onto the output (`Rgba8UnormSrgb`)
+//!
+//! Depth: the camera's depth buffers are reversed-Z on `Depth32Float` (0 at the far
+//! plane, 1 at the near one, cleared to `FAR_DEPTH`, tested with `Greater` and
+//! `GreaterEqual`), so they tell two surfaces apart by about 2^-24 x their distance
+//! from the eye at any near plane (`depth_resolution`), where a standard buffer loses
+//! that with distance^2 / near. A host may draw from 1 cm from the eye with an
+//! infinite far plane through them (`perspective` without a far plane). `set_camera`
+//! still takes a standard projection with depth 0..1: the renderer keeps it for its
+//! own work (culling, the shadow cascades' near and far planes, the water ranking,
+//! LOD) and gives the GPU the reversed copy (`projection::reverse_z`). The shaders
+//! reach the buffer through `FAR_DEPTH` and four helpers (common.wgsl), and the
+//! linear depth the screen-space passes read is the same as before. The pixel ray
+//! through a point of the screen (`ndc_ray`) comes from the projection, so the sky
+//! does not move with the near plane when the eye is kilometres from the origin.
 //!
 //! Skinning (`add_skinned_item`): a mesh with `Mesh::skin` is posed by a joint palette per
 //! instance, `P[j] = G[j] * IBM[j]` (the joint's posed model-space transform times its inverse
@@ -96,6 +115,7 @@ mod impostor;
 mod lightning;
 pub mod lights;
 pub mod lod;
+mod projection;
 mod sea;
 pub mod shadow;
 pub mod sky;
@@ -119,6 +139,7 @@ pub use hardware::{GpuKind, HardwareProbe, Score, calibrate, relative_cost, star
 pub use hdri::{HdriCalibration, HdriImage, OVERCAST_LUX, calibrate_hdri, estimate_sun};
 pub use impostor::{ImpostorId, atlas_layout, impostor_views};
 pub use lights::{Light, LightKind};
+pub use projection::{depth_resolution, perspective};
 pub use sea::Sea;
 pub use sky::Sun;
 pub use stats::{RenderStats, TARGET_MS, ULTRA_HEADROOM, WaterItem, WaterSurface, suggest_quality};
@@ -133,6 +154,27 @@ pub use wind::Wind;
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The camera's depth buffer is reversed-Z on `Depth32Float`: this is its value at the far
+/// plane, to which the camera's buffers are cleared (the depth pre-pass, the forward,
+/// transparent, glass, sky, ground, sea and rain passes over its depth, and every planar
+/// reflection's), the near plane lying at 1. common.wgsl's `FAR_DEPTH` is the same value. A
+/// 32-bit float keeps its relative precision all along its range, so the buffer tells two
+/// surfaces apart by about 2^-24 x their distance from the eye, whatever the near plane
+/// (`depth_resolution`), where a standard buffer loses that with distance^2 / near. The
+/// host's projection stays standard, depth 0..1 (`Renderer::set_camera`): the CPU works with
+/// it, and `write_globals` reverses the GPU's copy (`projection::reverse_z`).
+pub(crate) const FAR_DEPTH: f32 = 0.0;
+/// The depth test of the camera's passes over the reversed buffer: a fragment passes when its
+/// depth is greater, and with `NEARER_OR_EQUAL` also when it is equal (the sky, the ground,
+/// water, glass and the transparents over the opaque scene). `Equal` (the forward pass's
+/// cutout, `fs_impostor`) reads the same in both directions.
+pub(crate) const NEARER: wgpu::CompareFunction = wgpu::CompareFunction::Greater;
+pub(crate) const NEARER_OR_EQUAL: wgpu::CompareFunction = wgpu::CompareFunction::GreaterEqual;
+/// The clear value of the depth buffers that stay standard Z whatever the camera's does (an
+/// orthographic map has depth 0 at its near plane and 1 at its far one): the shadow cascades,
+/// the snow cover map, the impostor bakes (impostor.rs) and the hardware calibration
+/// (hardware.rs). Their compares stay `Less`, the shadow sampler `LessEqual`.
+const SHADOW_CLEAR: f32 = 1.0;
 const LINEAR_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 const MSAA_SAMPLES: u32 = 4;
@@ -2501,6 +2543,8 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        // Standard Z, like the maps it samples (`SHADOW_CLEAR`): a tap passes when it lies
+        // nearer to the light than the fragment's depth in the map.
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -2887,6 +2931,14 @@ impl Renderer {
     /// `orthographic_rh`, recognised from the matrix), and the eye position
     /// in world space (orthographic: any point on the view axis in front of
     /// the scene; it centres the ground backdrop).
+    ///
+    /// The depth buffer is reversed-Z whatever the projection: it stores the
+    /// depth the other way round, about 2^-24 x the distance from the eye at any
+    /// near plane (`depth_resolution`), so a near plane of 1 cm costs the far
+    /// world nothing. A near plane under about 5 cm wants the infinite far
+    /// plane (`perspective` with no far plane, `Mat4::perspective_infinite_rh`):
+    /// with a finite one the wider the ratio far / near, the worse the matrix
+    /// rounds.
     pub fn set_camera(&mut self, view: Mat4, proj: Mat4, position: Vec3) {
         self.view = view;
         self.proj = proj;
@@ -5841,10 +5893,12 @@ impl Renderer {
                 if c >= refresh.len() || c + 1 == t.shadow_layers.len() || !refresh[c] {
                     continue;
                 }
+                // The shadow maps are standard Z (`SHADOW_CLEAR`).
                 let mut pass = depth_pass(
                     encoder,
                     "shadow",
                     layer,
+                    SHADOW_CLEAR,
                     wgpu::StoreOp::Store,
                     self.ts("shadow"),
                 );
@@ -5853,7 +5907,14 @@ impl Renderer {
                 self.record(&mut pass, &plans.shadows[c], plans.args[c]);
             }
             if let (Some(draws), Some(layer)) = (&plans.snow, t.shadow_layers.last()) {
-                let mut pass = depth_pass(encoder, "snow cover", layer, wgpu::StoreOp::Store, None);
+                let mut pass = depth_pass(
+                    encoder,
+                    "snow cover",
+                    layer,
+                    SHADOW_CLEAR,
+                    wgpu::StoreOp::Store,
+                    None,
+                );
                 pass.set_bind_group(0, &self.globals_bind, &[]);
                 pass.set_bind_group(
                     2,
@@ -5868,6 +5929,7 @@ impl Renderer {
                     encoder,
                     "depth pre-pass",
                     &t.depth,
+                    FAR_DEPTH,
                     wgpu::StoreOp::Store,
                     self.ts("depth"),
                 );
@@ -5998,7 +6060,7 @@ impl Renderer {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &t.reflection_depth,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
+                            load: wgpu::LoadOp::Clear(FAR_DEPTH),
                             store: wgpu::StoreOp::Discard,
                         }),
                         stencil_ops: None,
@@ -7887,6 +7949,9 @@ impl Renderer {
         clip: Option<f32>,
     ) {
         let exposure = self.exposure();
+        // The GPU's projection is reversed (`projection::reverse_z`), here and in every planar
+        // reflection's globals; the host's standard one stays the CPU's (`self.proj`).
+        let proj = projection::reverse_z(proj);
         let view_proj = proj * view;
         let q = &self.quality;
         let mut b = Bytes::default();
@@ -9163,10 +9228,13 @@ fn sky_bind_group(
     })
 }
 
+/// A depth-only pass over `view`, cleared to `clear`: `FAR_DEPTH` for the camera's
+/// depth pre-pass, `SHADOW_CLEAR` for the standard-Z shadow maps.
 fn depth_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &str,
     view: &wgpu::TextureView,
+    clear: f32,
     store: wgpu::StoreOp,
     timestamp_writes: Option<wgpu::RenderPassTimestampWrites>,
 ) -> wgpu::RenderPass<'e> {
@@ -9176,7 +9244,7 @@ fn depth_pass<'e>(
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(1.0),
+                load: wgpu::LoadOp::Clear(clear),
                 store,
             }),
             stencil_ops: None,
@@ -9782,12 +9850,10 @@ fn ground_pipeline(
             buffers: &[],
             target: Some(HDR.into()),
             // In front of the far plane only: fills what nothing covered,
-            // and writes depth so the sky leaves it alone.
-            depth: Some(depth_state(
-                true,
-                wgpu::CompareFunction::LessEqual,
-                Default::default(),
-            )),
+            // and writes depth so the sky leaves it alone. Or-equal, and it stays so: all
+            // ground lies at one depth, and of two parts over a pixel the one drawn last
+            // shows (`render_part`).
+            depth: Some(depth_state(true, NEARER_OR_EQUAL, Default::default())),
             cull: None,
             samples,
             constants: &constants,
@@ -9810,18 +9876,23 @@ fn impostor_pipeline(
     // Depth only: the pre-pass (with MSAA its alpha-to-coverage stages, `coverage.rs`) and the
     // shadow maps.
     let depth_only = fs != "fs_impostor" && fs != "fs_impostor_reflect";
-    let (compare, write) = match fs {
-        "fs_impostor" => (wgpu::CompareFunction::Equal, false),
-        _ => (wgpu::CompareFunction::Less, true),
-    };
-    let bias = if shadow {
-        wgpu::DepthBiasState {
-            constant: 1,
-            slope_scale: 1.5,
-            clamp: 0.0,
-        }
-    } else {
-        Default::default()
+    // `fs_impostor` draws in the forward pass over the pre-pass's depth (Equal, no write); the
+    // pre-pass, the planar reflection and the shadow map write theirs. The shadow map is
+    // standard Z (`SHADOW_CLEAR`) and keeps `Less` and its bias; the camera's passes take the
+    // named compares and no bias.
+    let (compare, write, bias) = match fs {
+        "fs_impostor" => (wgpu::CompareFunction::Equal, false, Default::default()),
+        // Standard Z.
+        _ if shadow => (
+            wgpu::CompareFunction::Less,
+            true,
+            wgpu::DepthBiasState {
+                constant: 1,
+                slope_scale: 1.5,
+                clamp: 0.0,
+            },
+        ),
+        _ => (NEARER, true, Default::default()),
     };
     let groups: &[Option<&wgpu::BindGroupLayout>] = if shadow {
         &[Some(&l.globals), Some(&l.impostor), Some(&l.cascade)]
@@ -9880,11 +9951,8 @@ fn sky_pipeline(
             groups: &[Some(&l.globals), None, Some(&l.sky_clouds)],
             buffers: &[],
             target: Some(HDR.into()),
-            depth: Some(depth_state(
-                false,
-                wgpu::CompareFunction::LessEqual,
-                Default::default(),
-            )),
+            // At the far plane (`FAR_DEPTH` in vs_sky): wherever nothing nearer was drawn.
+            depth: Some(depth_state(false, NEARER_OR_EQUAL, Default::default())),
             cull: None,
             samples,
             constants: &[],
@@ -9922,11 +9990,8 @@ fn rain_pipeline(
                 }),
                 write_mask: wgpu::ColorWrites::ALL,
             }),
-            depth: Some(depth_state(
-                false,
-                wgpu::CompareFunction::LessEqual,
-                Default::default(),
-            )),
+            // Each streak's fragment takes its layer's depth (`frag_depth`); nothing is written.
+            depth: Some(depth_state(false, NEARER_OR_EQUAL, Default::default())),
             cull: None,
             samples,
             constants: &[],
@@ -9939,10 +10004,12 @@ fn rain_pipeline(
 /// (`SkinnedPipelines::forward`), by `Material::variant`: a cutout draws over the pre-pass with
 /// Equal, on exactly the samples it decided.
 fn forward_desc(variant: usize, skinned: bool, samples: u32) -> Forward<'static> {
+    // Cutout: the pre-pass already decided coverage; Equal keeps exactly those samples and
+    // needs no alpha test here.
     let compare = if variant >= 2 {
         wgpu::CompareFunction::Equal
     } else {
-        wgpu::CompareFunction::LessEqual
+        NEARER_OR_EQUAL
     };
     Forward {
         label: "forward",
@@ -9968,7 +10035,7 @@ fn transparent_desc(double_sided: usize, skinned: bool, samples: u32) -> Forward
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         },
-        depth: depth_state(false, wgpu::CompareFunction::LessEqual, Default::default()),
+        depth: depth_state(false, NEARER_OR_EQUAL, Default::default()),
         samples,
         front_cw: false,
         skinned,
@@ -9987,7 +10054,7 @@ fn glass_desc(
         fs,
         variant: double_sided,
         target,
-        depth: depth_state(false, wgpu::CompareFunction::LessEqual, Default::default()),
+        depth: depth_state(false, NEARER_OR_EQUAL, Default::default()),
         samples,
         front_cw: false,
         skinned: false,
@@ -10001,7 +10068,7 @@ fn reflect_desc(variant: usize, skinned: bool) -> Forward<'static> {
         fs: "fs_reflect",
         variant,
         target: HDR.into(),
-        depth: depth_state(true, wgpu::CompareFunction::Less, Default::default()),
+        depth: depth_state(true, NEARER, Default::default()),
         samples: 1,
         front_cw: true,
         skinned,
@@ -10048,11 +10115,8 @@ fn depth_pipeline(
             groups: &[Some(&l.globals), Some(&l.material)][..1 + cutout as usize],
             buffers: &buffers,
             target: None,
-            depth: Some(depth_state(
-                true,
-                wgpu::CompareFunction::Less,
-                Default::default(),
-            )),
+            // The camera's depth pre-pass writes the reversed buffer.
+            depth: Some(depth_state(true, NEARER, Default::default())),
             cull: cull(variant % 2 == 1),
             samples,
             constants: if cutout && samples > 1 {
@@ -10103,6 +10167,8 @@ fn shadow_pipeline(
             target: None,
             // Slope-scaled bias against acne on surfaces at grazing
             // sun angles; the normal offset in scene.wgsl does the rest.
+            // Standard Z: the shadow maps are cleared to `SHADOW_CLEAR`
+            // and read back with `LessEqual`.
             depth: Some(depth_state(
                 true,
                 wgpu::CompareFunction::Less,
@@ -10289,11 +10355,7 @@ impl SampledPipelines {
                         groups: &[Some(&l.globals), Some(&l.material), Some(&l.draw)],
                         buffers: &vertex_layouts(true),
                         target: None,
-                        depth: Some(depth_state(
-                            true,
-                            wgpu::CompareFunction::Less,
-                            Default::default(),
-                        )),
+                        depth: Some(depth_state(true, NEARER, Default::default())),
                         cull: cull(double_sided == 1),
                         samples,
                         constants: if samples > 1 { &samples_constant } else { &[] },
@@ -10922,6 +10984,77 @@ pub async fn headless_device_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// common.wgsl's `FAR_DEPTH` is this renderer's: the passes clear the camera's depth buffer
+    /// to `FAR_DEPTH`, and the shaders put the far plane at the same value.
+    #[test]
+    fn the_wgsl_far_depth_is_the_renderers() {
+        assert!(
+            COMMON.contains(&format!("const FAR_DEPTH: f32 = {FAR_DEPTH:?};")),
+            "common.wgsl and lib.rs disagree on the depth buffer's far value"
+        );
+    }
+
+    /// Every camera pass tests its depth with the named compares (`NEARER`, `NEARER_OR_EQUAL`),
+    /// so that turning the buffer round is a change of constants. lib.rs has no raw compare
+    /// outside four places: the two definitions, `Less` on the standard-Z shadow maps (the
+    /// shadow pipeline and the impostors' shadow arm, each saying so just above) and
+    /// `LessEqual` in the shadow sampler; the forward pass's cutout `Equal` reads the same in
+    /// both directions and may stay. terrain.rs, grass.rs and sea.rs have no raw `Less`.
+    #[test]
+    fn camera_pipelines_use_the_named_compares() {
+        let lines: Vec<&str> = include_str!("lib.rs")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("lib.rs before its tests")
+            .lines()
+            .collect();
+        let (mut named, mut shadow_maps, mut sampler, mut equal) = (0, 0, 0, 0);
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains("CompareFunction::") || line.trim_start().starts_with("//") {
+                continue;
+            }
+            let above = lines[i.saturating_sub(8)..i].join("\n");
+            if line.contains("const NEARER") {
+                named += 1;
+            } else if line.contains("CompareFunction::Less,") && above.contains("Standard Z") {
+                shadow_maps += 1;
+            } else if line.contains("compare: Some(wgpu::CompareFunction::LessEqual)") {
+                sampler += 1;
+            } else if line.contains("CompareFunction::Equal") {
+                equal += 1;
+            } else {
+                panic!(
+                    "a raw depth compare outside the named ones, line {}: {line}",
+                    i + 1
+                );
+            }
+        }
+        assert_eq!((named, shadow_maps, sampler), (2, 2, 1));
+        assert!(equal >= 2, "{equal} cutout compares");
+        for (name, source) in [
+            ("terrain.rs", include_str!("terrain.rs")),
+            ("grass.rs", include_str!("grass.rs")),
+            ("sea.rs", include_str!("sea.rs")),
+        ] {
+            assert!(!source.contains("CompareFunction::Less"), "{name}");
+        }
+    }
+
+    /// The helpers that read the depth buffer through `FAR_DEPTH` ask WGSL's `select(f, t, cond)`,
+    /// which is `t` when `cond` is true and `f` otherwise: the first operand is the reversed
+    /// buffer's reading, the second the standard one's (`FAR_DEPTH > 0.5`). Both ways round they
+    /// compile and validate; with them swapped the sea's clamp hid it nearer than a kilometre.
+    #[test]
+    fn the_depth_helpers_take_the_reversed_reading_first() {
+        for line in [
+            "return select(max(a, b), min(a, b), FAR_DEPTH > 0.5);",
+            "return select(d <= 0.0, d >= 1.0, FAR_DEPTH > 0.5);",
+            "return select(c.w - c.z, c.z, FAR_DEPTH > 0.5);",
+        ] {
+            assert!(COMMON.contains(line), "{line}");
+        }
+    }
 
     /// The in-place room light sends the bytes the full upload puts in the room tile: per row of
     /// the 2*dims[0]-wide texture, the room tile first and the sky tile after.

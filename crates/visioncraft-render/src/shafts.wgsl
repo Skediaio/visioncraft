@@ -57,8 +57,7 @@ fn vs_fullscreen(@builtin(vertex_index) i: u32) -> Out {
 // The world direction through a pixel (render size, top-left origin).
 fn pixel_dir(pixel: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>(pixel.x * g.viewport.z * 2.0 - 1.0, 1.0 - pixel.y * g.viewport.w * 2.0);
-    let p = g.inv_view_proj * vec4<f32>(ndc, 0.5, 1.0);
-    return normalize(p.xyz / p.w - g.camera.xyz);
+    return normalize(ndc_ray(ndc));
 }
 
 // The camera's viewing axis (world): linear depth is the distance along it.
