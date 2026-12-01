@@ -23,6 +23,13 @@ nothing here is a promise of a date.
 - **GPU skinning for GameCraft** (in v0.2.0): linear-blend skinning of glTF skins (joints and
   weights per vertex, a joint palette per instance) in every vertex stage, skinned items kept
   out of the far shadow cache.
+- **v0.2.3** (released): a reversed-Z camera depth buffer (`Depth32Float`, near 1, far 0;
+  hosts keep passing a standard projection, and `projection::perspective` allows a 1 cm near
+  plane with an infinite far one without surfaces showing through); a real night a host can set
+  (`set_moon` with its phase and its own light and shadows, `set_ambient_floor`, `set_stars`
+  turned by the sidereal time; defaults unchanged); glTF occlusion per the spec (only from
+  `occlusionTexture`, with its strength; `normalTexture.scale`); a headless `view.render` draws
+  a project's imported objects instead of their stand-in boxes, and refuses files over 64 MiB.
 - **v0.2.2** (released): planar reflections seal their cascades as the camera's view does (the
   far shadow map is no longer redrawn for a mover with water in view, and a stale shadow on the
   sea is fixed); the AppImage finds the asset library beside the `.AppImage` file or in
@@ -289,6 +296,24 @@ nothing here is a promise of a date.
 
 ## Next
 
+- **A far level for skinned characters (GameCraft, 2026-12-01):** a skinned item has one level
+  and no cull distance, so 50 walking characters each cost a full skinned draw however far away.
+  Give a skinned item a rigid far level (a posed snapshot or an impostor) and a cull distance,
+  and keep its shadow in the cached far cascade consistent with that.
+- **TextureCraft PBR glTF exports render in full (owner, 2026-11-30):** all texturing of test and
+  showcase assets is now done in TextureCraft (the PBR texture painter; it exports glTF, FBX, USD
+  and OBJ). Its glTF export (texturecraft-cli 0.6.1, checked on Salvo's carbine) already loads as
+  intended: an sRGB base colour, a normal map without tangents (the shader builds the frame from
+  screen derivatives) and an ORM image that `occlusionTexture` and `metallicRoughnessTexture`
+  share (R occlusion, G roughness, B metallic); no extensions, one REPEAT sampler, `TEXCOORD_0`
+  only. Left for other exporters, none urgent:
+  1. (done in v0.2.3: occlusion only from `occlusionTexture` with its strength, and the
+     normal `scale`);
+  2. `emissiveTexture`;
+  3. texture coordinate sets other than `TEXCOORD_0`, and `KHR_texture_transform`;
+  4. the per-texture sampler (wrap and filter modes);
+  5. `KHR_materials_clearcoat`, `_sheen`, `_specular`, `_ior`, and `_transmission` beyond
+     today's glass flag.
 - **Photographic quality (on par with commercial visualisers):** a side-by-side with public
   showcase renders of a commercial visualiser showed the gaps, in order of how much they show.
   Sources and costs are in the research report (kept outside the repo). Done first: analytic
