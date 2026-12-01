@@ -368,7 +368,9 @@ project, `true` back on.
 ```
 
 `object.add` records the file (relative to the project) and its size; it is placed like any
-catalogue asset as `user:<id>`. `object.remove` is refused while a planting uses it.
+catalogue asset as `user:<id>`. `object.remove` is refused while a planting uses it. A picture
+(`view.render`, `film.render`) reads the file beside the project file, at most 64 MB, and names
+one it cannot read under `problems` (the object shows as its stand-in box).
 
 A model with animations (glTF node animation: parts that turn, slide or tilt on keyframes) lists
 its clips with `query.clips {"model": "user:uo1"}`: `{clips: [{name, duration_s, channels}],

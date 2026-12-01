@@ -1125,7 +1125,7 @@ pub fn host_docs() -> Vec<CommandDoc> {
         host_doc(
             "view.render",
             "Render",
-            "Draws the project with the app's renderer, without a window: PNG to path beneath the write root, else returned as base64. Plants are grown before the picture is taken. The project does not change.",
+            "Draws the project with the app's renderer, without a window: PNG to path beneath the write root, else returned as base64. Plants are grown before the picture is taken; imported objects are drawn from their files beside the project file (one whose file cannot be read shows its stand-in and is named under problems). The project does not change.",
             vec![
                 p(
                     "path",
@@ -2117,6 +2117,8 @@ fn file_new(host: &mut dyn Host, params: &Value) -> Result<Value, String> {
     state.file = None;
     state.models.clear();
     state.missing.clear();
+    state.objects.clear();
+    state.object_missing.clear();
     state.saved = Some(Project::default());
     // What played, played on the project that went.
     if let Some(p) = host.playback() {
@@ -2141,6 +2143,8 @@ fn file_open(host: &mut dyn Host, params: &Value) -> Result<Value, String> {
     state.file = Some(std::path::absolute(&path).unwrap_or(path));
     state.models.clear();
     state.missing.clear();
+    state.objects.clear();
+    state.object_missing.clear();
     state.saved = Some(project.clone());
     state.sync_models(&project);
     let path = state.file.as_ref().map(|f| f.display().to_string());
@@ -2849,6 +2853,26 @@ fn view_render(host: &mut dyn Host, params: &Value) -> Result<Value, String> {
         }
         None => Default::default(),
     };
+    // The imported objects' files the host could read, and the ones it could not (said in
+    // `problems`: they are drawn as their stand-ins).
+    let state = host.state();
+    let objects: Vec<(String, std::sync::Arc<[u8]>)> = project
+        .objects
+        .iter()
+        .filter_map(|o| Some((o.file.clone(), state.objects.get(&o.file)?.clone())))
+        .collect();
+    let object_problems: Vec<String> = project
+        .objects
+        .iter()
+        .filter_map(|o| {
+            state.object_missing.get(&o.file).map(|why| {
+                format!(
+                    "imported object {} ({}) shows its stand-in: {why}",
+                    o.name, o.file
+                )
+            })
+        })
+        .collect();
     let request = RenderRequest {
         width,
         height,
@@ -2871,6 +2895,7 @@ fn view_render(host: &mut dyn Host, params: &Value) -> Result<Value, String> {
                 .filter_map(|f| Some((f.to_string(), state.images.get(f)?.clone())))
                 .collect()
         },
+        objects,
         assets: host.state().catalog.assets.clone(),
     };
     let models = host.state().models.clone();
@@ -2881,6 +2906,13 @@ fn view_render(host: &mut dyn Host, params: &Value) -> Result<Value, String> {
         Value::Object(map) => map,
         _ => Map::new(),
     };
+    // The host's word on the objects it could not hand over comes before the renderer's own
+    // problems (which name the file again, from the store that asked for it).
+    let mut problems: Vec<Value> = object_problems.into_iter().map(Value::String).collect();
+    if let Some(Value::Array(renderer)) = out.remove("problems") {
+        problems.extend(renderer);
+    }
+    out.insert("problems".into(), Value::Array(problems));
     out.insert("width".into(), width.into());
     out.insert("height".into(), height.into());
     out.insert("time".into(), json!(project.time));
