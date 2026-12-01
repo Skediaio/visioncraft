@@ -218,7 +218,7 @@ fn fs_sky_view(in: Out) -> @location(0) vec4<f32> {
     let s = (v - 0.5) * 2.0;
     let elevation = sign(s) * s * s * 0.5 * PI;
     let phi = uv.x * PI;
-    let sun = g.sun_dir.xyz;
+    let sun = g.sky_dir.xyz;
     var forward = vec2<f32>(sun.x, sun.z);
     if length(forward) < 1e-5 {
         forward = vec2<f32>(1.0, 0.0);
@@ -279,7 +279,7 @@ fn fs_aerial(in: Out) -> @location(0) vec4<f32> {
     let dir = normalize(ndc_ray(ndc));
     let s = (slice + 0.5) / AERIAL_SLICES;
     let t_max = g.aerial.y * s * s;
-    let sun = g.sun_dir.xyz;
+    let sun = g.sky_dir.xyz;
     let c = dot(dir, sun);
     let pr = phase_rayleigh(c);
     let origin = vec3<f32>(0.0, BOTTOM + g.aerial.z, 0.0);
