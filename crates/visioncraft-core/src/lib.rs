@@ -12,6 +12,7 @@ pub mod catalog;
 mod commands;
 pub mod curve;
 pub mod directing;
+mod engine;
 pub mod export;
 pub mod fence;
 pub mod film;

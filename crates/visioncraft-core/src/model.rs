@@ -56,8 +56,9 @@ pub enum ImportError {
     Format(String),
     /// Not a readable OBJ file.
     Obj(String),
-    /// A `.3dcraftasm` assembly; only parts are read.
-    Assembly,
+    /// 3DCraft's engine could not open the file or export it (`engine`): a part it cannot mesh,
+    /// an assembly whose sources cannot be read or whose mates cannot be solved.
+    Engine(String),
     /// A face without a persistent name (3dcraft names every face it builds; this means it did not).
     UnnamedFace { body: String, face: usize },
 }
@@ -67,7 +68,7 @@ impl fmt::Display for ImportError {
         match self {
             Self::Format(reason) => write!(f, "not a readable .3dcraft file: {reason}"),
             Self::Obj(reason) => write!(f, "not a readable OBJ file: {reason}"),
-            Self::Assembly => f.write_str("an assembly cannot be read, only a part"),
+            Self::Engine(why) => write!(f, "3DCraft's engine could not read it: {why}"),
             Self::UnnamedFace { body, face } => write!(f, "face {face} of body {body} has no name"),
         }
     }

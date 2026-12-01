@@ -9,9 +9,10 @@ written here unless the licence column says otherwise.
 
 | Where | Origin | Licence |
 |---|---|---|
-| `crates/visioncraft-core/Cargo.toml` | `craft3d-format`, `-doc`, `-regen`, `-tess`, `-topo`, `-zipstore` as git dependencies, tag `v0.3.0` | MIT |
+| `crates/visioncraft-core/Cargo.toml` | `craft3d-format`, `-doc`, `-regen`, `-tess`, `-topo`, `-zipstore`, `-engine`, `-render` as git dependencies, tag `v0.3.0` | MIT |
 | `crates/visioncraft-automation/Cargo.toml` | `craft3d-doc` (SHA-256) as git dependency | MIT |
 | `crates/visioncraft-core/src/import.rs` | Ported in outline from `crates/engine/src/scene.rs` | MIT |
+| `crates/visioncraft-core/src/engine.rs` | 3DCraft's colour rule for bodies and faces and the placement of assemblies are not ported: `craft3d-engine` is asked through its public `file.export` (`crates/engine/src/gltf_export.rs`, `crates/io/src/gltf.rs`, `crates/meshio/src/gltf.rs` there describe the file this reads); written anew | MIT |
 | `crates/visioncraft-automation/src/fields.rs` | Ported from `crates/automation/src/fields.rs` | MIT |
 | `crates/visioncraft-automation/src/lines.rs` | Ported from `crates/automation/src/lines.rs` | MIT |
 | `crates/visioncraft-automation/src/rpc.rs` | Ported from `crates/automation/src/rpc.rs` | MIT |
