@@ -510,15 +510,18 @@ fn the_star_field_turns_and_dims_as_asked() {
             .count()
     );
     assert_eq!(plain, same, "the identity rotation changed the picture");
-    // (A rounding step in the turned ray may move a star's edge by one step of 255.)
+    // (A rounding step in the turned ray may move a star's edge by one step of 255. On a GPU
+    // the pixel ray comes from the inverse projection (`ndc_ray`), whose f32 rounding is not
+    // mirror-symmetric across the image: on an Intel Iris Xe one star-edge pixel of 129,600 moves
+    // by more than a step. A field that did not turn, or turned wrongly, moves thousands.)
     let off_by = turned
         .chunks(4)
         .zip(flipped.chunks(4))
         .filter(|(p, q)| (0..3).any(|c| p[c].abs_diff(q[c]) > 1))
         .count();
-    assert_eq!(
-        off_by, 0,
-        "the turned field is not the picture turned in the image"
+    assert!(
+        off_by <= 8,
+        "the turned field is not the picture turned in the image: {off_by} pixels off"
     );
     assert!(a > 0.001, "no stars drawn: {a}");
     assert!(plain != turned, "the turn changed nothing");
