@@ -22,8 +22,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -36,28 +37,92 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # mesa-vulkan-drivers gives the renderer tests a software Vulkan adapter (lavapipe);
-      # without it wgpu falls back to GL on llvmpipe, which rejects the shaders.
       - name: Native system libraries (eframe, rfd, wgpu)
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgtk-3-dev libudev-dev mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgtk-3-dev libudev-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-nextest
-      # One process per test: in one `cargo test` process the visioncraft lib tests hold on to
-      # their GPU memory and grow to ~20 GB at 4 threads, past the 16 GB runner, which then shuts
-      # down. Per process the peak stays at ~7.5 GB. nextest skips doctests; the workspace has
-      # none that run (only `text` and `ignore` blocks), so `cargo test --doc` is not needed.
-      - run: cargo nextest run --workspace --locked --no-fail-fast
-        env:
-          # No hardware GPU here: render the reference scenes, compare them on a real GPU.
-          VISIONCRAFT_RENDER_ONLY: 1
       # Native-only tools (visioncraft-assets, visioncraft-cli control channel) are left out.
       - run: cargo check --target wasm32-unknown-unknown -p visioncraft-core -p visioncraft-render -p visioncraft-automation -p visioncraft -p pipe-length
 
+  # Compiles every test binary once and hands them to the shards as a nextest archive, so
+  # the shards run tests and never compile.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || '' }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Native system libraries (eframe, rfd, wgpu)
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgtk-3-dev libudev-dev
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest archive --workspace --locked --archive-file nextest-archive.tar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextest-archive
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  # Eight shards of the archive. The slowest single test (`reference`
+  # shading_is_the_same_every_time, ~11 minutes) is the floor for one shard.
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      # The tests read files from the repository (fixtures, reference images).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || '' }}
+          persist-credentials: false
+      # mesa-vulkan-drivers gives the renderer tests a software Vulkan adapter (lavapipe);
+      # without it wgpu falls back to GL on llvmpipe, which rejects the shaders. The other
+      # libraries are what the test binaries link against.
+      - name: Native system libraries (eframe, rfd, wgpu)
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libgtk-3-dev libudev-dev mesa-vulkan-drivers
+      # Running an archive needs only the cargo-nextest binary, not a build: the runner image
+      # already has a Rust toolchain, and nothing is compiled here.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nextest-archive
+      # One process per test (nextest's model): in one `cargo test` process the visioncraft
+      # lib tests hold on to their GPU memory and grow to ~20 GB at 4 threads, past the 16 GB
+      # runner, which then shuts down. Per process the peak stays at ~7.5 GB. nextest skips
+      # doctests; the workspace has none that run (only `text` and `ignore` blocks).
+      # `slice` deals the tests out round-robin over the sorted test list, so the heavy
+      # renderer tests (listed one after the other per binary) land on different shards;
+      # `hash` only balances the test count, and with 1357 tests of very uneven cost a few
+      # unlucky heavy ones could share a shard. A new test shifts the slices, which is fine:
+      # the shards are independent.
+      - run: >
+          cargo nextest run
+          --archive-file nextest-archive.tar.zst
+          --workspace-remap .
+          --profile ci
+          --partition slice:${{ matrix.shard }}/8
+          --no-fail-fast
+        env:
+          # No hardware GPU here: render the reference scenes, compare them on a real GPU.
+          VISIONCRAFT_RENDER_ONLY: 1
+
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -66,3 +131,22 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
+
+  # The one status to depend on (branch protection, release.yml): green only if every job is.
+  ci-ok:
+    if: always()
+    needs: [lint, build, test, deny]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All jobs succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then
+              echo "a job did not succeed" >&2
+              exit 1
+            fi
+          done

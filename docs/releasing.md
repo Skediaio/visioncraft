@@ -21,7 +21,8 @@ each needs the owner's go.
 3. **Get the commit onto `main`**, through a pull request that passes CI.
 
 4. **Rehearse.** In Actions, run the "release" workflow on `main`, leave `tag` empty and
-   `dry_run` on (the default). It verifies that commit, runs the CI gate on it and builds every
+   `dry_run` on (the default). It verifies that commit, requires a green CI run of it (a pull request run counts in a
+   rehearsal) and builds every
    archive and the AppImage under the workspace version. The archives, the AppImage,
    `SHA256SUMS` and the notes are kept as workflow artifacts; nothing is published. Fix and
    repeat until it is green. No tag exists yet at this point, so nothing can be published by
@@ -40,7 +41,7 @@ each needs the owner's go.
    the release will be called.
 
 6. **Push the tag**: `git push origin vX.Y.Z`. That push is the go. The pipeline verifies the
-   tag, runs the gate, builds, checksums, writes the notes and publishes.
+   tag, requires the green CI run of that commit (waiting for it if it is still running), builds, checksums, writes the notes and publishes.
 
 7. **Look at the release page**: the title, the notes, three archives, the AppImage and
    `SHA256SUMS`.
@@ -61,7 +62,7 @@ previous release".
 | Job | What it does |
 |---|---|
 | `verify` | `tools/release/verify-tag.sh`: the tag exists and is annotated, is named `v<workspace version>`, and a release tag is on `main`. Fails before anything is built. |
-| `gate` | The CI workflow (`.github/workflows/ci.yml`), called on the tagged commit: fmt, clippy, tests, the wasm32 check and cargo-deny. |
+| `gate` | `tools/release/wait-for-ci.sh`: requires a green run of `.github/workflows/ci.yml` (fmt, clippy, tests, the wasm32 check, cargo-deny) for exactly the tagged commit, and does not run it again. A run still queued or running is waited for (polled every minute, at most 90 minutes); a commit with no run after 10 minutes, or with only failed runs, fails the job. Any green run of that commit is enough, even when a re-run is going or failed. Counted: `push` runs on `main`, and in a rehearsal `pull_request` runs too. It runs next to the build jobs; `checksums`, and so `publish`, need it. The `workflow_call` trigger of `ci.yml` is not used by the release. |
 | `build-desktop`, `build-web`, `build-source` | The three archives, below. `build-desktop` also packs the AppImage from the binaries it built. |
 | `checksums` | `SHA256SUMS` over the three archives and the AppImage. |
 | `notes` | `tools/release` (the crate `release`, run as `cargo xtask`): the notes, below. |
