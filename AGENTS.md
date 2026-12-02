@@ -15,21 +15,29 @@ Reads 3dcraft (`.3dcraft`) designs; other CAD sources may follow.
 - Agents working in parallel each own their directories. Only the orchestrator edits shared
   files (the root `Cargo.toml`, this file).
 
-## Build server
+## Build server and test tiers
 
-- The default build server is the build server (<host-ip>, user `<user>`, SSH alias
-  the build server): 32 cores, much RAM. Run heavy builds and test runs there
-  (`cargo build`, `cargo clippy`, `cargo test`, the wasm32 build) rather than on `the local machine`, the local machine the agents run on (8 cores, Intel Iris Xe).
-- Reach it with `ssh the build server; the `HostKeyAlias` in the SSH config means the bare IP fails
-  host key verification.
-- Sync the working tree with `rsync -az --delete --exclude target --exclude .claude ./
-  the build server:visioncraft/`, then run cargo there after `. ~/.cargo/env`. Start long runs
-  detached (`nohup ... > ~/check.log 2>&1 &`) so a dropped connection does not kill them.
-- The server has no GPU: wgpu falls back to a software adapter there, so the pixel references in
-  `crates/visioncraft-render/tests/reference.rs`, the GPU recipe renders
-  (`cargo test -p visioncraft-cli --test cli -- --ignored`) and visual check renders run on
-  `the local machine`. On the build server, run
-  `cargo test --workspace --exclude visioncraft-render && cargo test -p visioncraft-render --lib`.
+- Rust never compiles on the machine the agents run on. Every `cargo` build, check or test goes
+  through `the build script` (it syncs the checkout to a build host and runs the command there; see
+  `the build script --help`). Use `--pool` for builds and tests so worktrees share warm slots, and
+  `--bg` / `--wait <id>` for runs that can pass 10 minutes.
+- Run the tiers in this order; never run a higher tier to find what a lower one catches.
+
+| Tier | When | Command | Budget |
+|---|---|---|---|
+| T0 check | after every edit round, before any test | `the build script rcheck` (fmt, then clippy `--workspace --all-targets -D warnings`) | under a minute warm |
+| T1 fast | before every commit | `the build script --pool cargo nextest run --profile fast` plus, when the diff touches wasm code, `cargo check --target wasm32-unknown-unknown` with the package list of `ci.yml` | a few minutes |
+| T1g | before a commit that touches `visioncraft-render`, the window or the pictures | `the build script --cap gpu --pool cargo nextest run --profile gpu` (only the binaries the task needs, with `-E`) | 1 to 10 minutes |
+| T2 full | once per batch, before `main` moves | T1 and the whole `gpu` profile on a GPU runner (`--cap gpu`), then CI | see CI |
+
+- GPU tests run on a real GPU (`--cap gpu`), never on the build server's software adapter: the
+  pixel references in `crates/visioncraft-render/tests/reference.rs` are made on a hardware GPU,
+  and lavapipe takes hours where an integrated GPU takes minutes. When no GPU runner is available
+  (`the build script` exits 2), say so in the report and leave T1g/T2 to the orchestrator; do not fall
+  back to the software adapter.
+- CI (`.github/workflows/ci.yml`) has no GPU either: it renders the references without comparing
+  them (`VISIONCRAFT_RENDER_ONLY=1`), with the tests split over parallel jobs. The release
+  (`release.yml`) never re-runs CI: it requires the green CI run of the tagged commit.
 
 ## Rules
 

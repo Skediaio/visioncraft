@@ -7,7 +7,13 @@ name: release
 # No checkout keeps the token: it is used by the `publish` job alone, through `gh`.
 #
 # The build jobs restore no cache: release binaries are built from scratch, never from a
-# cache the default branch wrote. The gate (ci.yml) and the notes job keep theirs.
+# cache the default branch wrote. The notes job keeps its own.
+#
+# The gate does not run CI again: the tag is pushed with the commit it names, so ci.yml is
+# already running or done for that commit. The `gate` job only requires its green run
+# (tools/release/wait-for-ci.sh) and waits for it if needed, while the build jobs run next
+# to it. `checksums`, and so `publish`, need the gate: nothing is published without a green CI.
+# The `workflow_call` trigger of ci.yml is not used by this workflow any more.
 #
 # `build-desktop` also packs the AppImage of the two binaries (`cargo xtask appimage`);
 # `checksums` and `publish` take it in with the archives.
@@ -82,14 +88,30 @@ jobs:
           if [ -z "$tag" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then tag="$GITHUB_REF_NAME"; fi
           tools/release/verify-tag.sh "$tag" >> "$GITHUB_OUTPUT"
 
+  # A green ci.yml run of exactly the tagged commit, waited for when it is still running.
+  # A rehearsal (dispatch) also accepts the run of a pull request on that commit.
   gate:
     needs: verify
-    uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ needs.verify.outputs.commit }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - name: Require green CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          ALLOW_PR: ${{ github.event_name == 'workflow_dispatch' }}
+        run: tools/release/wait-for-ci.sh
 
   build-desktop:
-    needs: [verify, gate]
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -130,7 +152,7 @@ jobs:
           if-no-files-found: error
 
   build-web:
-    needs: [verify, gate]
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -141,8 +163,10 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
-      - name: Install Trunk
-        run: cargo install trunk --locked --version 0.22.1
+      # The prebuilt release, verified by the action: `cargo install` took 5 minutes.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: trunk@0.22.1
       # A real build for the browser: CI only checks that the wasm target compiles.
       - name: Build
         working-directory: apps/visioncraft
@@ -163,7 +187,7 @@ jobs:
 
   # The source without assets/: the library is built from its sources, never shipped.
   build-source:
-    needs: [verify, gate]
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -186,7 +210,7 @@ jobs:
           if-no-files-found: error
 
   checksums:
-    needs: [build-desktop, build-web, build-source]
+    needs: [gate, build-desktop, build-web, build-source]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
