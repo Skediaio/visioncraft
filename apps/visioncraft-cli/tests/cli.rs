@@ -10,8 +10,19 @@ const GARDEN: &str = concat!(
     "/../../crates/visioncraft-automation/docs/examples/garden.json"
 );
 
+/// The binary under test, looked up at run time: nextest (and `cargo test` since Rust 1.94) sets
+/// `CARGO_BIN_EXE_<name>` when the test runs, remapped when CI runs the tests from a nextest
+/// archive on another machine, where the compile-time path does not exist. The compile-time
+/// value is the fallback for an older `cargo test`.
+fn bin() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_visioncraft-cli").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_visioncraft-cli")),
+        PathBuf::from,
+    )
+}
+
 fn cli(args: &[&str], cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_visioncraft-cli"))
+    Command::new(bin())
         .args(args)
         .current_dir(cwd)
         .output()
@@ -253,7 +264,7 @@ fn a_failing_batch_saves_nothing_and_exit_codes_say_why() {
 #[test]
 fn serve_speaks_json_lines() {
     let d = dir("serve");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_visioncraft-cli"))
+    let mut child = Command::new(bin())
         .args(["serve", "--automation-write-root", "."])
         .current_dir(&d)
         .stdin(std::process::Stdio::piped())
@@ -341,7 +352,7 @@ fn the_cli_lists_the_clips_of_a_model() {
         })]
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_visioncraft-cli"))
+    let mut child = Command::new(bin())
         .args(["serve", "--automation-write-root", "."])
         .current_dir(&d)
         .stdin(std::process::Stdio::piped())
@@ -950,7 +961,7 @@ fn recipes_render_through_the_mcp_server() {
             )
             .unwrap();
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_visioncraft-cli"))
+        let mut child = Command::new(bin())
             .args([
                 "mcp",
                 "--automation-read-root",

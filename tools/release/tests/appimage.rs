@@ -19,11 +19,17 @@ fn xtask(name: &str, args: &[&str]) -> (Option<i32>, String, String, PathBuf) {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create a test folder");
-    let out = Command::new(env!("CARGO_BIN_EXE_release"))
-        .args(args)
-        .current_dir(&dir)
-        .output()
-        .expect("run the release tool");
+    let out = Command::new(
+        // At run time first: from a nextest archive the compile-time path does not exist.
+        std::env::var_os("CARGO_BIN_EXE_release").map_or_else(
+            || PathBuf::from(env!("CARGO_BIN_EXE_release")),
+            PathBuf::from,
+        ),
+    )
+    .args(args)
+    .current_dir(&dir)
+    .output()
+    .expect("run the release tool");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let _ = std::fs::remove_dir_all(&dir);
