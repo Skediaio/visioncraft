@@ -1,0 +1,25 @@
+# nextest profiles. Run one with `cargo nextest run --profile <name>`.
+#
+# The GPU set is every package whose tests open a wgpu device (`headless_device()`):
+#   visioncraft-render  lib tests (src/lib.rs, batch.rs) and all tests/*.rs binaries
+#   visioncraft         the app crate (example.rs, agents.rs, extension.rs, hardware.rs, ...)
+#   visioncraft-cli     tests/cli.rs runs `visioncraft-cli render`, which draws on the GPU
+# These packages also hold tests that need no GPU; a package is the tightest cut that stays
+# correct without tagging single tests. Everything else (core, automation, flora, tools,
+# examples) never touches wgpu.
+
+# CI shards (`--profile ci`): no fail-fast, every shard reports all of its failures.
+[profile.ci]
+fail-fast = false
+# Report a test as SLOW after 5 minutes and every 5 minutes after, but never kill it:
+# `reference::shading_is_the_same_every_time` takes ~11 minutes on lavapipe. No
+# `terminate-after`, so there is no limit.
+slow-timeout = { period = "300s" }
+
+# Local tier 1: everything that needs no GPU.
+[profile.fast]
+default-filter = "not (package(visioncraft-render) | package(visioncraft) | package(visioncraft-cli))"
+
+# Local tier 2: only the tests of the packages that need a GPU.
+[profile.gpu]
+default-filter = "package(visioncraft-render) | package(visioncraft) | package(visioncraft-cli)"
