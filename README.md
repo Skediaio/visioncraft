@@ -12,9 +12,9 @@ Status: version 0.0.0, not published.
 
 ## Gallery
 
-Pictures of the built-in examples, rendered with VisionCraft's own renderer on a laptop's
-integrated GPU (Intel Iris Xe), about 20 seconds each at 1600x900. Nothing is painted over or
-edited afterwards.
+Pictures of the built-in examples, rendered with VisionCraft's own renderer (v0.2.5) on a
+desktop GPU (AMD Radeon RX 7900 XTX) at 1600x900 with `--quality photo`. Nothing is painted over
+or edited afterwards.
 
 ![Golden hour on the coast example: the sun low over the sea, the house behind the dunes](docs/images/coast-golden-hour.jpg)
 
