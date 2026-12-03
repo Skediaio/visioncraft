@@ -2263,6 +2263,8 @@ pub struct Renderer {
     /// The albedo light bounces off below the horizon (`set_bounce_albedo`); `None`: the
     /// ground plane's colour.
     bounce_albedo: Option<Vec3>,
+    /// The atmosphere's turbidity (`set_turbidity`), `sky::TURBIDITY` by default.
+    turbidity: f32,
     atmosphere: Atmosphere,
     ground: Option<Ground>,
     /// A scene material the ground is drawn with (`set_ground_material`).
@@ -2725,7 +2727,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let sun = Sun::from_angles(180.0, 45.0);
-        let sky = sky::Sky::new(sun.direction);
+        let sky = sky::Sky::with_turbidity(sun.direction, sky::TURBIDITY);
         let material_capacity = 64u32;
         let material_table = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("materials"),
@@ -2787,6 +2789,7 @@ impl Renderer {
             sky_view_dirty: true,
             ground_kcd: Vec3::ZERO,
             bounce_albedo: None,
+            turbidity: sky::TURBIDITY,
             atmosphere: Atmosphere::default(),
             ground: None,
             ground_look: None,
@@ -3160,7 +3163,7 @@ impl Renderer {
         let sky_moved =
             lights.sky_dir != self.lights.sky_dir || lights.moon_sky != self.lights.moon_sky;
         self.lights = lights;
-        self.sky = sky::Sky::new(lights.sky_dir);
+        self.sky = sky::Sky::with_turbidity(lights.sky_dir, self.turbidity);
         if light_moved {
             // Not `invalidate_shadows`: the cascades keep their maps and matrices (each is
             // sampled with its own, a picture of an earlier light) and `cascade_refresh` redraws
@@ -3480,6 +3483,29 @@ impl Renderer {
         let a = albedo.map(Vec3::from);
         if a != self.bounce_albedo {
             self.bounce_albedo = a;
+            self.update_ambient(false);
+        }
+    }
+
+    /// The haze of the air for the analytic skies: Preetham's turbidity, 1.7 to 10 (clamped; a
+    /// non-finite value is ignored). 2.5 (`sky::TURBIDITY`, the default) is today's look, a
+    /// clear day, and every picture is unchanged by it. Typical values: 2 very clear, 2.5
+    /// clear, 4-6 hazy or dusty, 8-10 heavy dust. A higher value gives a paler, less saturated
+    /// sky and sky ambient. It acts on Preetham and on the physical sky (whose aerosol amount
+    /// scales with (turbidity - 1), as turbidity is the ratio of the aerosol's and the
+    /// air's optical depth plus one), not on an HDRI. The sun's own light stays the host's
+    /// (`set_sun`): a dimmer, redder sun under a dusty sky is set on its `Sun`. The colour of
+    /// the light the ground bounces is `set_bounce_albedo`. It redraws the sky's tables and
+    /// the environment, so change it only when it changes noticeably.
+    pub fn set_turbidity(&mut self, turbidity: f32) {
+        if !turbidity.is_finite() {
+            return;
+        }
+        let t = turbidity.clamp(1.7, 10.0);
+        if t != self.turbidity {
+            self.turbidity = t;
+            self.sky = sky::Sky::with_turbidity(self.lights.sky_dir, t);
+            self.physical.invalidate();
             self.update_ambient(false);
         }
     }
@@ -8168,7 +8194,8 @@ impl Renderer {
         let res = q.shadow_resolution as f32;
         b.floats(&[cascades.count as f32, res, 1.0 / res, self.shadow_distance]);
         let [shadow_radius_m, shadow_mode] = q.shadow_filter_uniform();
-        b.floats(&[shadow_radius_m, shadow_mode, 0.0, 0.0]);
+        let aerosol = (self.turbidity - 1.0) / (sky::TURBIDITY - 1.0);
+        b.floats(&[shadow_radius_m, shadow_mode, aerosol, 0.0]);
         let (w, h) = (w as f32, h as f32);
         b.floats(&[w, h, 1.0 / w, 1.0 / h]);
         b.floats(&[

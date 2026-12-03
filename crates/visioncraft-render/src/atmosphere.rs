@@ -257,6 +257,11 @@ impl PhysicalSky {
         self.luts_done
     }
 
+    /// The aerosol amount changed: the two fixed LUTs are drawn again by the next `update`.
+    pub fn invalidate(&mut self) {
+        self.luts_done = false;
+    }
+
     /// Records the aerial perspective pass for the camera and sun in the globals.
     pub fn update_aerial(
         &self,
