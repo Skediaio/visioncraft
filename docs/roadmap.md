@@ -474,6 +474,8 @@ nothing here is a promise of a date.
 ## Known gaps
 
 - Nothing has been verified on Windows or macOS.
+- GameCraft sees speckle around a lamp on llvmpipe (reported 2026-12-03 against v0.2.5); its
+  lamp stills are read through a median meanwhile. Not yet reproduced here; cause unknown.
 - Loading still hitches on weak integrated GPUs.
 - Plans and wall photos placed in the desktop app before EXIF orientation was honoured, from a
   JPEG with an orientation other than 1 (a phone photo shot upright), were sized and cornered in
