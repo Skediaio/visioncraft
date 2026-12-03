@@ -30,6 +30,10 @@ nothing here is a promise of a date.
   turned by the sidereal time; defaults unchanged); glTF occlusion per the spec (only from
   `occlusionTexture`, with its strength; `normalTexture.scale`); a headless `view.render` draws
   a project's imported objects instead of their stand-in boxes, and refuses files over 64 MiB.
+- **v0.2.6** (released): `Renderer::set_turbidity` (1.7 to 10, default 2.5 unchanged) for the
+  Preetham sky and the physical sky (its aerosol scales with turbidity - 1): a dusty day gives a
+  paler sky and sky ambient. The warm bounce of sand was already `set_bounce_albedo`. For
+  GameCraft's desert map.
 - **v0.2.5** (released): a `.3dcraft` part's faces get the colours 3DCraft's own rule gives
   them (inherited through cuts and fillets, a face's own colour, the colour of a coloured tool
   body), read from an in-memory craft3d-engine glTF export while our finer meshing stays;
