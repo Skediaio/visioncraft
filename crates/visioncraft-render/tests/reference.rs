@@ -2821,3 +2821,63 @@ fn grass_grows_on_its_mask_and_not_at_low() {
         .count();
     assert!(differ <= MAX_DIFFERING, "{differ} pixels differ");
 }
+
+fn saturation(c: [f32; 3]) -> f32 {
+    let max = c[0].max(c[1]).max(c[2]);
+    (max - c[0].min(c[1]).min(c[2])) / max
+}
+
+/// A higher turbidity gives the physical sky a paler zenith; the default is the sky as drawn.
+#[test]
+fn turbidity_pales_the_physical_sky() {
+    let aspect = W as f32 / H as f32;
+    let mut r = renderer(W, H);
+    demo::spheres(&mut r);
+    let up = demo::camera(Vec3::new(0.0, 1.5, 6.0), Vec3::new(0.0, 6.0, 0.0), aspect);
+    setup(&mut r, up, demo::noon_sun(), 15.0);
+    let clear = mean(&capture(&mut r, W, H), 0, 0, W, 20);
+    r.set_turbidity(8.0);
+    settle(&mut r);
+    let dusty = mean(&capture(&mut r, W, H), 0, 0, W, 20);
+    assert!(
+        saturation(dusty) < saturation(clear),
+        "zenith: clear {clear:?}, dusty {dusty:?}"
+    );
+    r.set_turbidity(visioncraft_render::sky::TURBIDITY);
+    settle(&mut r);
+    let back = mean(&capture(&mut r, W, H), 0, 0, W, 20);
+    for c in 0..3 {
+        assert!(
+            (back[c] - clear[c]).abs() < 1.0,
+            "default restores: {back:?} vs {clear:?}"
+        );
+    }
+}
+
+/// The underside of a slab is lit by the light the ground bounces: a warm bounce albedo makes
+/// it warmer than the default grey.
+#[test]
+fn warm_bounce_albedo_warms_the_underside() {
+    let aspect = W as f32 / H as f32;
+    let mut r = renderer(W, H);
+    let mut slab = MeshData::default();
+    slab.add_box(Vec3::new(-30.0, 3.0, -30.0), Vec3::new(30.0, 3.2, 30.0));
+    let slab = r.add_mesh(&slab.mesh()).expect("slab");
+    let white = r.add_material(&Material {
+        base_color: [0.8, 0.8, 0.8, 1.0],
+        roughness: 0.9,
+        ..Default::default()
+    });
+    r.add_item(slab, white, &[Mat4::IDENTITY]);
+    let up = demo::camera(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 3.0, -4.0), aspect);
+    setup(&mut r, up, demo::noon_sun(), 12.0);
+    settle(&mut r);
+    let grey = mean(&capture(&mut r, W, H), W / 4, H / 4, 3 * W / 4, 3 * H / 4);
+    r.set_bounce_albedo(Some([0.6, 0.45, 0.3]));
+    settle(&mut r);
+    let warm = mean(&capture(&mut r, W, H), W / 4, H / 4, 3 * W / 4, 3 * H / 4);
+    assert!(
+        warm[0] / warm[2] > grey[0] / grey[2] + 0.02,
+        "underside: grey bounce {grey:?}, warm bounce {warm:?}"
+    );
+}

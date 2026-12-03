@@ -53,7 +53,10 @@ fn medium(altitude: f32) -> Medium {
     let r = RAYLEIGH * exp(-h / RAYLEIGH_H);
     let m = exp(-h / MIE_H);
     let ozone = OZONE * max(0.0, 1.0 - abs(h - 25.0) / 15.0);
-    return Medium(r, MIE_SCATTER * m, r + MIE_EXTINCT * m + ozone);
+    // `g.shadow_filter.z`: the aerosol amount against the default turbidity's (lib.rs
+    // `set_turbidity`), exactly 1 by default.
+    let aerosol = g.shadow_filter.z;
+    return Medium(r, MIE_SCATTER * m * aerosol, r + MIE_EXTINCT * m * aerosol + ozone);
 }
 
 // Distance along a ray from radius r with cosine mu to a sphere of radius

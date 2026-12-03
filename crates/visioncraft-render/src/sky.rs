@@ -12,7 +12,9 @@
 
 use glam::Vec3;
 
-/// Atmospheric turbidity: 2.5 is a clear day.
+/// The default atmospheric turbidity: 2.5 is a clear day. `Sky::with_turbidity` and
+/// `Renderer::set_turbidity` take any value in 1.7..10 (Preetham's range); the physical sky
+/// scales its aerosol by (t - 1) / (TURBIDITY - 1).
 pub const TURBIDITY: f32 = 2.5;
 
 /// The sun's angular radius as drawn: 0.5 degrees, about twice the real one,
@@ -179,7 +181,11 @@ fn perez(c: &[Vec3; 5], cos_theta: f32, gamma: f32) -> Vec3 {
 
 impl Sky {
     pub fn new(sun_dir: Vec3) -> Sky {
-        let t = TURBIDITY;
+        Sky::with_turbidity(sun_dir, TURBIDITY)
+    }
+
+    /// The sky for a turbidity `t` (2 very clear, 2.5 clear, 4-6 hazy, up to 10 heavy haze).
+    pub fn with_turbidity(sun_dir: Vec3, t: f32) -> Sky {
         // The model is defined for the sun above the horizon only; below it,
         // keep the horizon sky and fade to night (civil twilight, -6 deg).
         let elevation = sun_dir.y.clamp(-1.0, 1.0).asin();
@@ -441,6 +447,36 @@ mod tests {
         assert!(luminance(up) > luminance(down));
         // Diffuse sky on a horizontal surface: 5-40 klx on a clear day.
         assert!((5_000.0..40_000.0).contains(&luminance(up)), "{up}");
+    }
+
+    fn saturation(c: Vec3) -> f32 {
+        let max = c.max_element();
+        (max - c.min_element()) / max
+    }
+
+    #[test]
+    fn new_is_the_default_turbidity() {
+        let d = Sun::from_angles(200.0, 45.0).direction;
+        let (a, b) = (Sky::new(d), Sky::with_turbidity(d, TURBIDITY));
+        assert_eq!(a.perez, b.perez);
+        assert_eq!((a.zenith, a.sun, a.day), (b.zenith, b.sun, b.day));
+    }
+
+    #[test]
+    fn dust_lowers_the_sky_saturation() {
+        let d = Sun::from_angles(180.0, 45.0).direction;
+        let (clear, dusty) = (Sky::new(d), Sky::with_turbidity(d, 8.0));
+        let mid = Vec3::new(0.0, 0.5, -0.8).normalize();
+        for dir in [Vec3::Y, mid] {
+            let (c, h) = (
+                saturation(clear.radiance(dir)),
+                saturation(dusty.radiance(dir)),
+            );
+            assert!(
+                h < c,
+                "dir {dir}: saturation {h} at t=8 against {c} at t=2.5"
+            );
+        }
     }
 
     #[test]
