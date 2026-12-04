@@ -15,23 +15,14 @@ Reads 3dcraft (`.3dcraft`) designs; other CAD sources may follow.
 - Agents working in parallel each own their directories. Only the orchestrator edits shared
   files (the root `Cargo.toml`, this file).
 
-## Build server
+## Heavy builds
 
-- The default build server is the build server (<host-ip>, user `<user>`, SSH alias
-  the build server): 32 cores, much RAM. Run heavy builds and test runs there
-  (`cargo build`, `cargo clippy`, `cargo test`, the wasm32 build) rather than on `the local machine`, the local machine the agents run on (8 cores, Intel Iris Xe).
-- Reach it with `ssh the build server; the `HostKeyAlias` in the SSH config means the bare IP fails
-  host key verification.
-- Run cargo there with `the build script -C <worktree> -- '<command>'` (or `--pool`, `--bg` for long
-  runs): it syncs the checkout and keeps build output off the root disk. Never rsync a tree to a
-  directory of your own and build there: the root disk  is shared by every lane and a
-  workspace target fills it (34 GB on 2026-12-03). Pass `CARGO_TARGET_DIR=<build-dir>` as an env
-  prefix inside the one quoted command, never through `bash -c '...'`, and remove what a run leaves
-  once it is done.
-- The server has no GPU: wgpu falls back to a software adapter there, so the pixel references in
-  `crates/visioncraft-render/tests/reference.rs`, the GPU recipe renders
-  (`cargo test -p visioncraft-cli --test cli -- --ignored`) and visual check renders run on
-  `the local machine`. On the build server, run
+- Run heavy builds and test runs (`cargo build`, `cargo clippy`, `cargo test`, the wasm32 build)
+  through `the build script`, not on the local machine. The host-specific instructions are in the
+  agents' private rules, not in this repository.
+- GPU checks (the pixel references in `crates/visioncraft-render/tests/reference.rs`, the GPU
+  recipe renders `cargo test -p visioncraft-cli --test cli -- --ignored`, visual check renders)
+  need a host with a GPU. Without one, run
   `cargo test --workspace --exclude visioncraft-render && cargo test -p visioncraft-render --lib`.
 
 ## Rules
