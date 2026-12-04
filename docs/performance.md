@@ -244,7 +244,7 @@ not measured yet: the build server's software adapter has none worth noting.
 
 ## Measured (November 2026)
 
-The local machine (Intel Iris Xe, 8 threads), the four examples, `wait assets timed 1280 720` natively
+A laptop-class machine (Intel Iris Xe, 8 threads), the four examples, `wait assets timed 1280 720` natively
 and the browser smoke check (headless Chromium, WebGPU over Vulkan, 1600 x 900, auto quality).
 The machine was shared with other jobs, so single numbers move by 20 to 50 %.
 

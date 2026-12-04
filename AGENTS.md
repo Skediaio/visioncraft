@@ -4,17 +4,6 @@ Real-time visualisation of designs: load or draw a house or garden, add material
 lights from an open-source library, and walk through it. Browser first (WebGPU), desktop second.
 Reads 3dcraft (`.3dcraft`) designs; other CAD sources may follow.
 
-## Who does what
-
-- **Fable orchestrates.** The main session plans, writes shared scaffolding, briefs agents,
-  verifies their results and reports. It does not do bulk work itself.
-- **Sonnet and Haiku agents do bulk work:** implementation, builds, test runs, file surveys,
-  asset ingestion.
-- **Opus agents do thinking work:** design questions, API discovery in unfamiliar code,
-  rendering maths, reviews.
-- Agents working in parallel each own their directories. Only the orchestrator edits shared
-  files (the root `Cargo.toml`, this file).
-
 ## Building and testing
 
 - `cargo build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
