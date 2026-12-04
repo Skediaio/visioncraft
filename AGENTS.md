@@ -15,14 +15,12 @@ Reads 3dcraft (`.3dcraft`) designs; other CAD sources may follow.
 - Agents working in parallel each own their directories. Only the orchestrator edits shared
   files (the root `Cargo.toml`, this file).
 
-## Heavy builds
+## Building and testing
 
-- Run heavy builds and test runs (`cargo build`, `cargo clippy`, `cargo test`, the wasm32 build)
-  through `the build script`, not on the local machine. The host-specific instructions are in the
-  agents' private rules, not in this repository.
-- GPU checks (the pixel references in `crates/visioncraft-render/tests/reference.rs`, the GPU
-  recipe renders `cargo test -p visioncraft-cli --test cli -- --ignored`, visual check renders)
-  need a host with a GPU. Without one, run
+- `cargo build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
+  and the wasm32 build (`cargo build -p visioncraft-render --target wasm32-unknown-unknown`).
+- The pixel references in `crates/visioncraft-render/tests/reference.rs` and the GPU recipe
+  renders (`cargo test -p visioncraft-cli --test cli -- --ignored`) need a GPU. Without one, run
   `cargo test --workspace --exclude visioncraft-render && cargo test -p visioncraft-render --lib`.
 
 ## Rules
